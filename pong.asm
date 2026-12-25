@@ -1,4 +1,4 @@
-; Pong CPC MVP - Mode 2
+; Pong CPC MVP - Mode 0 (160x200)
 ; Assembleur: RASM
 
     ORG #4000
@@ -149,7 +149,7 @@ DRAW_BOUNDARIES:
     ret
 
 PLOT_FULL_BYTE:
-    ; HL = X (aligné sur 8), DE = Y
+    ; HL = X (divisé par 2), DE = Y
     push hl         ; Save X
     
     ; Calcul adresse Y dans HL
@@ -280,7 +280,7 @@ NEG_HL:
 
 ; -------------------------------------------
 ; PLOT_PIXEL_XOR
-; HL = X (0-639), DE = Y (0-199)
+; HL = X (0-159), DE = Y (0-199)
 ; -------------------------------------------
 PLOT_PIXEL_XOR:
     push hl         ; Save X
