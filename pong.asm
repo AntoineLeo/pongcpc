@@ -33,6 +33,7 @@ START:
     ; --- Initialisation Jeu ---
     call CLS            ; Effacer la VRAM (Important !)
     call DRAW_BOUNDARIES
+    call DRAW_RACKET_L
     call DRAW_BALL      ; Dessine la balle initiale
 
 MAIN_LOOP:
@@ -172,6 +173,31 @@ PLOT_FULL_BYTE:
     add hl, bc      ; HL = Adresse finale
     
     ld (hl), #FF 
+    ret
+
+DRAW_RACKET_L:
+    ; Raquette gauche statique : 8 pixels de large (4 octets), 8 lignes.
+    ld b, 8
+    ld de, (RacketLY)
+.row_loop:
+    push bc
+    ld hl, 8               ; X pixel ; PLOT_FULL_BYTE calcule X/2
+    ld c, 4                ; 4 octets = 8 pixels
+.col_loop:
+    push hl
+    push bc
+    call PLOT_FULL_BYTE
+    pop bc
+    pop hl
+    dec c
+    jr z, .row_done
+    inc hl
+    inc hl                 ; Avancer de 2 pixels = 1 octet en Mode 0
+    jr .col_loop
+.row_done:
+    pop bc
+    inc de
+    djnz .row_loop
     ret
 
 ERASE_BALL:
@@ -393,6 +419,3 @@ TABLE_Y_H:  defs 200
 
 TABLE_PIXEL_MASK:
     db #AA, #55
-
-    ; Generation DSK
-    SAVE "PONG.BIN", START, $-START, DSK, "pong.dsk"

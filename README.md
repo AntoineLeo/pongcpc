@@ -1,9 +1,12 @@
 # Pong CPC - MVP
 Projet de Pong pour Amstrad CPC en Mode 0 couleur (160x200 pixels).
 
+## Definition of done
+Un programme pong similaire en tout point à la version originale du jeu sorti dans les années 70.
+
 ## Prérequis
-- Le MCP `rasm` pour assembler les sources Z80 ;
-- Un émulateur Amstrad CPC.
+- Le MCP `rasm` pour assembler les sources Z80 doit être disponible;
+- Le MCP de l'émulateur `CPCSyntaxError` doit être disponible.
 
 ## Build
 Utilisez le MCP `rasm` avec `assemble_file` pour assembler `pong.asm` et produire `pong.bin`.
