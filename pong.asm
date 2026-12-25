@@ -45,11 +45,15 @@ BALL_HEIGHT        EQU 4
 SPACE_LINE         EQU 5
 SPACE_MASK         EQU #80       ; 0 = enfoncée, 1 = relâchée
 
-; Limites logiques pour la collision frontale avec la raquette gauche.
+; Limites logiques pour les collisions frontales avec les raquettes.
 ; Les rectangles sont inclusifs : les contacts sur leurs bords comptent.
 RACKET_L_RIGHT        EQU RACKET_L_X + RACKET_WIDTH - 1       ; 25
 RACKET_L_FRONT_X      EQU RACKET_L_X + RACKET_WIDTH           ; 26
 BALL_LEFT_OVERLAP_MIN EQU RACKET_L_X - (BALL_WIDTH - 1)       ; 23
+RACKET_R_PREV_MAX     EQU RACKET_R_X                           ; 126
+BALL_RIGHT_OVERLAP_MIN EQU RACKET_R_X - (BALL_WIDTH - 1)      ; 125
+BALL_RIGHT_OVERLAP_MAX EQU RACKET_R_X + RACKET_WIDTH          ; 128 (exclusif)
+RACKET_R_IMPACT_X     EQU RACKET_R_X - BALL_WIDTH             ; 124
 ; Centre précédent de la balle au centre ou à droite de celui de la raquette :
 ; avec deux largeurs de 2 pixels, cela équivaut à PrevBallX >= RACKET_L_X (24).
 
@@ -958,6 +962,7 @@ UPDATE_POSITION:
 .collision:
     ; Seule la position finale post-clamps est affichée et testée.
     call CHECK_LEFT_COLLISION
+    call CHECK_RIGHT_COLLISION
     ret
 
 SCORE_LEFT_GOAL:
@@ -1083,6 +1088,69 @@ CHECK_LEFT_COLLISION:
     call NEG_HL
     ld (VelX), hl
     ld hl, RACKET_L_FRONT_X
+    ld (BallX), hl
+    ret
+
+.no_hit:
+    ret
+
+CHECK_RIGHT_COLLISION:
+    ; PrevVelX doit être strictement positif : rejeter zéro et les négatifs.
+    ld hl, (PrevVelX)
+    ld a, h
+    or l
+    jp z, .no_hit           ; PrevVelX = 0
+    ld a, h
+    and #80
+    jp nz, .no_hit          ; PrevVelX négatif
+
+    ; PrevBallX <= RACKET_R_PREV_MAX, comparaison non signée 16 bits.
+    ld hl, RACKET_R_PREV_MAX
+    ld de, (PrevBallX)
+    or a
+    sbc hl, de
+    jp c, .no_hit           ; PrevBallX > RACKET_R_PREV_MAX
+
+    ; AABB horizontal final : BallX >= 125 et BallX < 128.
+    ld hl, (BallX)
+    ld bc, BALL_RIGHT_OVERLAP_MAX
+    or a
+    sbc hl, bc
+    jp nc, .no_hit          ; BallX >= borne exclusive
+    ld hl, (BallX)
+    ld bc, BALL_RIGHT_OVERLAP_MIN
+    or a
+    sbc hl, bc
+    jp c, .no_hit           ; BallX < borne minimale
+
+    ; AABB vertical final inclusif avec la raquette droite courante.
+    ld hl, (RacketRY)
+    ld bc, BALL_HEIGHT - 1
+    or a
+    sbc hl, bc
+    ld (RacketTestMin), hl  ; RacketRY - (BALL_HEIGHT - 1)
+    ld hl, (RacketRY)
+    ld bc, RACKET_HEIGHT - 1
+    add hl, bc
+    ld (RacketTestMax), hl  ; RacketRY + (RACKET_HEIGHT - 1)
+
+    ld hl, (BallY)
+    ld de, (RacketTestMin)
+    or a
+    sbc hl, de
+    jp c, .no_hit           ; au-dessus
+    ld hl, (RacketTestMax)
+    ld de, (BallY)
+    or a
+    sbc hl, de
+    jp c, .no_hit           ; au-dessous
+
+    ; Impact : BallX=124 et VelX négatif dérivé de PrevVelX.
+    ; BallY et VelY, déjà résolus par les murs, ne sont pas modifiés ici.
+    ld hl, (PrevVelX)
+    call NEG_HL
+    ld (VelX), hl
+    ld hl, RACKET_R_IMPACT_X
     ld (BallX), hl
     ret
 
