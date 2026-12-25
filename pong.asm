@@ -25,11 +25,13 @@ RACKET_MIN_Y       EQU CENTER_Y_START
 RACKET_MAX_Y       EQU CENTER_LAST_Y - (RACKET_HEIGHT - 1)
 
 SCORE_L_X          EQU 43
+SCORE_L_TENS_X     EQU SCORE_L_X - 7       ; 36 : un pixel entre les chiffres
 SCORE_R_X          EQU 125
 SCORE_R_TENS_X     EQU SCORE_R_X - 7       ; 118 : un pixel entre les chiffres
 SCORE_Y            EQU 37
 GLYPH_WIDTH        EQU 6
 GLYPH_HEIGHT       EQU 21
+MAX_LEFT_SCORE     EQU 99
 MAX_RIGHT_SCORE    EQU 99
 
 ; Sortie gauche : BallX < 8 termine la manche au lieu de rebondir.
@@ -64,6 +66,7 @@ START:
     ld (RoundActive), a       ; 0 = manche inactive
     ld (SpaceWasPressed), a   ; 0 = aucun appui mémorisé
     ld (SpaceWaitRelease), a  ; 0 = nouveau cycle de service accepté
+    ld (LeftScore), a         ; score gauche persistant initialisé uniquement ici
     ld (RightScore), a        ; score droit persistant initialisé uniquement ici
     ld sp, #C000        
     call INIT_TABLES
@@ -636,25 +639,62 @@ DRAW_CENTER_LINE:
     ret
 
 DRAW_SCORES:
-    ; Le score gauche reste 0 pour cette demande.
-    ld hl, SCORE_L_X
-    ld de, SCORE_Y
-    ld ix, ZERO_GLYPH
-    call DRAW_GLYPH
+    call DRAW_LEFT_SCORE
     jp DRAW_RIGHT_SCORE
 
-; Efface le glyphe gauche (X=43..48) sans toucher aux pixels voisins X=42
-; et X=49 qui partagent ses octets Mode 0. Aucun sprite ne chevauche cette zone.
+; Dessine uniquement le score gauche, sans effacer les anciens pixels.
+DRAW_LEFT_SCORE:
+    ; LeftScore est borné à 99 : la division par 10 ne peut donc
+    ; produire que des chiffres de 0 à 9.
+    ld a, (LeftScore)
+    ld b, 0                 ; B = dizaines
+    cp 10
+    jr c, .left_units
+.left_tens_loop:
+    sub 10
+    inc b
+    cp 10
+    jr nc, .left_tens_loop
+
+    push af                 ; conserver les unités pendant le dessin
+    ld a, b
+    call SELECT_GLYPH
+    ld hl, SCORE_L_TENS_X
+    ld de, SCORE_Y
+    call DRAW_GLYPH
+    pop af
+
+.left_units:
+    call SELECT_GLYPH
+    ld hl, SCORE_L_X
+    ld de, SCORE_Y
+    call DRAW_GLYPH
+    ret
+
+; Efface la zone gauche complète (X=36..48) sans toucher aux pixels voisins
+; X=35 et X=49 qui partagent les octets Mode 0. Aucun sprite ne chevauche cette zone.
 CLEAR_LEFT_SCORE:
     ld e, SCORE_Y
     ld b, GLYPH_HEIGHT
 .row_loop:
     push bc
     push de
-    ld hl, SCORE_L_X
-    call CALC_PIXEL_ADDRESS  ; HL = octet de X=43 (X=42/43)
+    ld hl, SCORE_L_TENS_X
+    call CALC_PIXEL_ADDRESS  ; HL = octet de X=36 (X=36/37)
     ld a, (hl)
-    and #AA                  ; conserve X=42, efface X=43
+    and #00                  ; X=36/37
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=38/39
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=40/41
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=42/43
     ld (hl), a
     inc hl
     ld a, (hl)
@@ -874,16 +914,14 @@ UPDATE_POSITION:
     add hl, de
     ld (BallY), hl
 
-    ; Résolution d'abord du mur droit.
+    ; Sortie droite : but pour le joueur gauche, sans rebond ni clamp.
     ld hl, (BallX)
     ld bc, BALL_RIGHT_LIMIT + 1
     or a
     sbc hl, bc
     jr c, .test_left_wall
-    call NEGATE_VEL_X
-    ld hl, BALL_RIGHT_LIMIT
-    ld (BallX), hl
-    jr .update_y
+    call SCORE_LEFT_GOAL
+    ret                     ; aucune physique après le reset
 
 .test_left_wall:
     ; Sortie gauche : but pour le joueur droit, sans rebond ni clamp.
@@ -922,15 +960,35 @@ UPDATE_POSITION:
     call CHECK_LEFT_COLLISION
     ret
 
+SCORE_LEFT_GOAL:
+    ; Un seul point par sortie droite, avec saturation à 99.
+    ld a, (LeftScore)
+    cp MAX_LEFT_SCORE
+    jr nc, .left_score_saturated
+    inc a
+    ld (LeftScore), a
+.left_score_saturated:
+    ; Le prochain service part vers la gauche.
+    ld hl, #FFFF
+    ld (VelX), hl
+    ld (PrevVelX), hl
+    jp POST_GOAL_RESET
+
 SCORE_RIGHT_GOAL:
     ; Un seul point par sortie gauche, avec saturation à 99.
     ld a, (RightScore)
     cp MAX_RIGHT_SCORE
-    jr nc, .score_saturated
+    jr nc, .right_score_saturated
     inc a
     ld (RightScore), a
-.score_saturated:
+.right_score_saturated:
+    ; Le prochain service part vers la droite.
+    ld hl, 1
+    ld (VelX), hl
+    ld (PrevVelX), hl
+    jp POST_GOAL_RESET
 
+POST_GOAL_RESET:
     ; La manche suivante attend un nouveau service.
     xor a
     ld (RoundActive), a
@@ -958,12 +1016,10 @@ SCORE_RIGHT_GOAL:
     ld (BallY), hl
     ld (OldY), hl
     ld hl, 1
-    ld (VelX), hl
-    ld (PrevVelX), hl
     ld (VelY), hl
 
-    ; Les deux scores réapparaissent immédiatement, avec le nouveau score
-    ; droit. Effacer d'abord rend ce redraw idempotent ; la raquette droite
+    ; Les deux scores réapparaissent immédiatement, avec les scores mis à jour.
+    ; Effacer d'abord rend ce redraw idempotent ; la raquette droite
     ; est restaurée après les glyphes car elle partage des octets avec eux.
     ; MAIN_LOOP dessinera ensuite la balle réinitialisée une fois.
     call CLEAR_LEFT_SCORE
@@ -1246,6 +1302,7 @@ INIT_TABLES:
 RoundActive: db 0
 SpaceWasPressed: db 0
 SpaceWaitRelease: db 0
+LeftScore: defs 1              ; initialisé à 0 dans START uniquement
 RightScore: defs 1             ; initialisé à 0 dans START uniquement
 
 BallX:  dw 80
