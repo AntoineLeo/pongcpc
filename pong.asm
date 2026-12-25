@@ -108,9 +108,35 @@ MAIN_LOOP:
 
     ; --- Logique ---
     call ERASE_BALL
-    call ERASE_RACKET_L
+
+    ; Mémoriser l'ancienne position avant le mouvement. Seule une raquette
+    ; dont la position change est effacée puis redessinée ; les butées et
+    ; les touches simultanées ne provoquent donc aucun rendu superflu.
+    ld hl, (RacketLY)
+    ld (OldRacketLY), hl
     call MOVE_RACKET_L
+    ld hl, (OldRacketLY)
+    ld de, (RacketLY)
+    or a
+    sbc hl, de
+    jr z, .left_racket_unchanged
+    call ERASE_RACKET_L
     call DRAW_RACKET_L
+.left_racket_unchanged:
+
+    ld hl, (RacketRY)
+    ld (OldRacketRY), hl
+    call MOVE_RACKET_R
+    ld hl, (OldRacketRY)
+    ld de, (RacketRY)
+    or a
+    sbc hl, de
+    jr z, .right_racket_unchanged
+    call ERASE_RACKET_R
+    call RESTORE_RIGHT_UNITS_IF_OVERLAP
+    call DRAW_RACKET_R
+.right_racket_unchanged:
+
     ; Une fois la manche lancée, la physique ne dépend plus d'Espace.
     ld a, (RoundActive)
     or a
@@ -156,6 +182,7 @@ MAIN_LOOP:
     ld (RoundActive), a
     xor a
     ld (SpaceWasPressed), a
+    call HIDE_SCORES
     jr .update_position
 
 .space_pressed:
@@ -340,17 +367,26 @@ SAVE_RECT:
     ret
 
 DRAW_RACKET_L:
-    ld hl, RACKET_L_X
+    ; X=24/25 occupent un octet Mode 0 complet : #AA OR #55 = #FF.
+    ; Une adresse et une écriture pleine octet par ligne suffisent.
     ld de, (RacketLY)
     ld b, RACKET_HEIGHT
-    ld c, RACKET_WIDTH
-    call PLOT_RECT
+.row_loop:
+    push bc
+    push de
+    ld hl, RACKET_L_X
+    call CALC_PIXEL_ADDRESS
+    ld (hl), #FF
+    pop de
+    pop bc
+    inc e
+    djnz .row_loop
     ret
 
 ERASE_RACKET_L:
-    ; X=24 et X=25 occupent le même octet Mode 0. La balle ayant déjà
-    ; été restaurée, effacer cet octet ne peut pas effacer la balle.
-    ld de, (RacketLY)
+    ; Effacer à l'ancienne position, avant le dessin à la nouvelle position.
+    ; X=24 et X=25 occupent le même octet Mode 0.
+    ld de, (OldRacketLY)
     ld b, RACKET_HEIGHT
 .row_loop:
     push bc
@@ -365,31 +401,31 @@ ERASE_RACKET_L:
     ret
 
 MOVE_RACKET_L:
-    push de                 ; E servira à conserver l’état de O
+    push de                 ; E servira à conserver l’état de A
 
-    ; O : ligne 4, bit 2 (0 = touche pressée).
-    ld d, 4
+    ; A et Q sont sur la ligne 8 : une seule lecture pour les deux touches.
+    ; A = ligne 8, bit 3 ; Q = ligne 8, bit 5 (0 = touche pressée).
+    ld d, 8
     call READ_KEY_LINE
-    and #04
-    ld e, a                 ; E = #00 si O pressée, #04 sinon
-
-    ; P : ligne 3, bit 3 (0 = touche pressée).
-    ld d, 3
-    call READ_KEY_LINE
+    ld e, a                 ; conserver la ligne brute
+    ld b, a
     and #08
-    ld b, a                 ; B = #00 si P pressée, #08 sinon
+    ld e, a                 ; E = #00 si A pressée, #08 sinon
+    ld a, b
+    and #20
+    ld b, a                 ; B = #00 si Q pressée, #20 sinon
 
-    ; O+P simultanées : aucun déplacement, y compris aux bornes.
+    ; A+Q simultanées : aucun déplacement, y compris aux bornes.
     ld a, e
     or b
     jr z, .end
 
-    ; O seule : monter.
+    ; A seule : monter.
     ld a, e
     or a
     jr z, .move_up
 
-    ; P seule : descendre. Si aucune touche n’est pressée, sortir.
+    ; Q seule : descendre. Si aucune touche n’est pressée, sortir.
     ld a, b
     or a
     jr z, .move_down
@@ -430,6 +466,72 @@ MOVE_RACKET_L:
     pop de
     ret
 
+MOVE_RACKET_R:
+    push de                 ; E servira à conserver l’état de P
+
+    ; P : ligne 3, bit 3 (0 = touche pressée).
+    ld d, 3
+    call READ_KEY_LINE
+    and #08
+    ld e, a                 ; E = #00 si P pressée, #08 sinon
+
+    ; M : ligne 3, bit 5 (0 = touche pressée).
+    ld d, 3
+    call READ_KEY_LINE
+    and #20
+    ld b, a                 ; B = #00 si M pressée, #20 sinon
+
+    ; P+M simultanées : aucun déplacement, y compris aux bornes.
+    ld a, e
+    or b
+    jr z, .end
+
+    ; P seule : monter.
+    ld a, e
+    or a
+    jr z, .move_up
+
+    ; M seule : descendre. Si aucune touche n’est pressée, sortir.
+    ld a, b
+    or a
+    jr z, .move_down
+    jr .end
+
+.move_up:
+    ld hl, (RacketRY)
+    ld bc, RACKET_MIN_Y
+    or a
+    sbc hl, bc
+    jr nc, .up_in_range
+    ld hl, RACKET_MIN_Y
+    ld (RacketRY), hl
+    jr .end
+.up_in_range:
+    ld a, h
+    or l
+    jr z, .end
+    ld hl, (RacketRY)
+    dec hl
+    ld (RacketRY), hl
+    jr .end
+
+.move_down:
+    ld hl, (RacketRY)
+    ld bc, RACKET_MAX_Y
+    or a
+    sbc hl, bc
+    jr c, .down_in_range
+    ld hl, RACKET_MAX_Y
+    ld (RacketRY), hl
+    jr .end
+.down_in_range:
+    ld hl, (RacketRY)
+    inc hl
+    ld (RacketRY), hl
+.end:
+    pop de
+    ret
+
 READ_KEY_LINE:
     ; D = ligne de la matrice (0–9), A = état des touches (0 = pressée).
     ld bc, #F40E
@@ -453,11 +555,65 @@ READ_KEY_LINE:
     ret
 
 DRAW_RACKET_R:
-    ld hl, RACKET_R_X
+    ; X=126/127 occupent un octet Mode 0 complet : #AA OR #55 = #FF.
+    ; Une adresse et une écriture pleine octet par ligne suffisent.
     ld de, (RacketRY)
     ld b, RACKET_HEIGHT
-    ld c, RACKET_WIDTH
-    call PLOT_RECT
+.row_loop:
+    push bc
+    push de
+    ld hl, RACKET_R_X
+    call CALC_PIXEL_ADDRESS
+    ld (hl), #FF
+    pop de
+    pop bc
+    inc e
+    djnz .row_loop
+    ret
+
+ERASE_RACKET_R:
+    ; Effacer à l'ancienne position. X=126 et X=127 partagent un octet
+    ; Mode 0 avec les unités du score ; celles-ci sont restaurées ci-dessous
+    ; si l’ancienne position de la raquette chevauchait leur zone.
+    ld de, (OldRacketRY)
+    ld b, RACKET_HEIGHT
+.row_loop:
+    push bc
+    push de
+    ld hl, RACKET_R_X
+    call CALC_PIXEL_ADDRESS
+    ld (hl), 0
+    pop de
+    pop bc
+    inc e
+    djnz .row_loop
+    ret
+
+RESTORE_RIGHT_UNITS_IF_OVERLAP:
+    ; Pendant une manche, les scores sont masqués : ne jamais les restaurer.
+    ld a, (RoundActive)
+    or a
+    ret nz
+
+    ; Utiliser l’ancienne position sauvegardée avant MOVE_RACKET_R. Les
+    ; rectangles sont inclusifs : le score occupe Y=37..57 et la raquette
+    ; 10 pixels.
+    ld hl, (OldRacketRY)
+    ld de, SCORE_Y + GLYPH_HEIGHT       ; 58 : première ligne sous le score
+    or a
+    sbc hl, de
+    jr nc, .no_restore      ; ancienne position sous le score
+
+    ld hl, (OldRacketRY)
+    ld bc, RACKET_HEIGHT - 1
+    add hl, bc
+    ld de, SCORE_Y
+    or a
+    sbc hl, de
+    jr c, .no_restore       ; bas de la raquette au-dessus du score
+
+    call DRAW_RIGHT_UNITS
+.no_restore:
     ret
 
 DRAW_CENTER_LINE:
@@ -486,6 +642,45 @@ DRAW_SCORES:
     ld ix, ZERO_GLYPH
     call DRAW_GLYPH
     jp DRAW_RIGHT_SCORE
+
+; Efface le glyphe gauche (X=43..48) sans toucher aux pixels voisins X=42
+; et X=49 qui partagent ses octets Mode 0. Aucun sprite ne chevauche cette zone.
+CLEAR_LEFT_SCORE:
+    ld e, SCORE_Y
+    ld b, GLYPH_HEIGHT
+.row_loop:
+    push bc
+    push de
+    ld hl, SCORE_L_X
+    call CALC_PIXEL_ADDRESS  ; HL = octet de X=43 (X=42/43)
+    ld a, (hl)
+    and #AA                  ; conserve X=42, efface X=43
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=44/45
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=46/47
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #55                  ; efface X=48, conserve X=49
+    ld (hl), a
+    pop de
+    pop bc
+    inc e
+    djnz .row_loop
+    ret
+
+; Masque les deux scores au lancement. La raquette droite partage des octets
+; avec les unités du score droit : la redessiner après l'effacement.
+HIDE_SCORES:
+    call CLEAR_LEFT_SCORE
+    call CLEAR_RIGHT_SCORE
+    call DRAW_RACKET_R
+    ret
 
 ; Efface les deux zones du score droit ligne par ligne. Les masques
 ; complémentaires préservent X=124 et X=131, qui partagent des octets
@@ -554,6 +749,18 @@ DRAW_RIGHT_SCORE:
     pop af
 
 .right_units:
+    jp DRAW_RIGHT_UNITS
+
+; Dessine uniquement les unités du score droit, sans effacer les autres
+; pixels. Utile pour restaurer les octets partagés avec la raquette droite.
+DRAW_RIGHT_UNITS:
+    ld a, (RightScore)
+.units_loop:
+    cp 10
+    jr c, .units_ready
+    sub 10
+    jr .units_loop
+.units_ready:
     call SELECT_GLYPH
     ld hl, SCORE_R_X
     ld de, SCORE_Y
@@ -755,11 +962,13 @@ SCORE_RIGHT_GOAL:
     ld (PrevVelX), hl
     ld (VelY), hl
 
-    ; Mise à jour ciblée du score droit. La ligne et les raquettes ne sont
-    ; pas effacées ; la raquette droite est restaurée après les glyphes
-    ; si elle chevauche leur zone. MAIN_LOOP dessinera la balle une fois.
+    ; Les deux scores réapparaissent immédiatement, avec le nouveau score
+    ; droit. Effacer d'abord rend ce redraw idempotent ; la raquette droite
+    ; est restaurée après les glyphes car elle partage des octets avec eux.
+    ; MAIN_LOOP dessinera ensuite la balle réinitialisée une fois.
+    call CLEAR_LEFT_SCORE
     call CLEAR_RIGHT_SCORE
-    call DRAW_RIGHT_SCORE
+    call DRAW_SCORES
     call DRAW_RACKET_R
     ret
 
@@ -1048,8 +1257,10 @@ PrevBallX: dw 80
 PrevVelX:  dw 1
 VelX:   dw 1
 VelY:   dw 1
-RacketLY:   dw RACKET_L_Y
-RacketRY:   dw RACKET_R_Y  ; position initiale conservée, position courante entre les buts
+RacketLY:   dw RACKET_L_Y  ; position courante de la raquette gauche
+RacketRY:   dw RACKET_R_Y  ; position courante de la raquette droite
+OldRacketLY: dw RACKET_L_Y ; ancienne position utilisée pour l'effacement
+OldRacketRY: dw RACKET_R_Y ; ancienne position et restauration du score droit
 RacketTestMin: dw 0
 RacketTestMax: dw 0
 
