@@ -17,7 +17,8 @@ Utiliser le MCP `CPCSyntaxError` pour tester la bonne exécution du code
 ## État actuel
 - Mode 0, coordonnées X : 0–159, Y : 0–199.
 - Fond noir avec une ligne centrale verticale pointillée, deux raquettes verticales fines de 2 × 10 pixels, des scores bloc 0–0 en haut (glyphe 6 × 21 pixels, côtés de 2 pixels et barres de 3 pixels) et une balle de 2 × 4 pixels CPC, visuellement carrée grâce à la compensation du ratio du Mode 0.
-- La balle rebondit encore sur les quatre murs. Pour préserver les limites de l’ancienne balle, les tests et clamps droite/bas de `UPDATE_POSITION` compensent `BALL_WIDTH - 1` à droite et `BALL_HEIGHT - 1` en bas : les bords occupés restent au maximum X=152 et Y=174. Le rebond haut et `MAIN_LOOP`/VBL sont inchangés, tandis que le seuil gauche a été corrigé pour rebondir dès X=7 et clamper à X=8 ; il n’y a pas de clavier ni de collisions balle/raquette.
+- La balle rebondit encore sur les quatre murs. Pour préserver les limites de l’ancienne balle, les tests et clamps droite/bas de `UPDATE_POSITION` compensent `BALL_WIDTH - 1` à droite et `BALL_HEIGHT - 1` en bas : les bords occupés restent au maximum X=152 et Y=174. Le rebond haut et la seule séquence d’attente VBL sont inchangés ; `MAIN_LOOP` ajoute `ERASE_RACKET_L`, `MOVE_RACKET_L` et `DRAW_RACKET_L` dans la logique, tandis que le seuil gauche a été corrigé pour rebondir dès X=7 et clamper à X=8 ; il n’y a pas encore de collisions balle/raquette ni de contrôle de la raquette droite.
+- La raquette gauche se déplace verticalement avec **O** (haut) et **P** (bas), d’un pixel par frame, entre Y=27 et Y=180. En butée basse, ses pixels occupent Y=180 à Y=189, jusqu’au bas de la ligne pointillée. **O+P simultanées** annule le déplacement, y compris aux bornes. Son effacement et son redessin sont synchronisés avec la VBL et préservent les chevauchements avec la balle.
 
 ## Référence visuelle
 - Capture de référence : `doc/reference/pong-original.png` (Wikimedia Commons, domaine public).
@@ -31,10 +32,11 @@ Utiliser le MCP `CPCSyntaxError` pour tester la bonne exécution du code
 - [x] Scores bloc 0–0 en haut avec un glyphe 6 × 21 pixels à côtés épais.
 - [x] Balle de 2 × 4 pixels CPC, visuellement carrée grâce à la compensation du ratio Mode 0.
 - [x] Dessin et effacement avec sauvegarde VRAM pour préserver les éléments statiques.
-- [x] Limites droite/bas compensant `BALL_WIDTH - 1` et `BALL_HEIGHT - 1`, sans modifier `MAIN_LOOP` ni la VBL.
+- [x] Limites droite/bas compensant `BALL_WIDTH - 1` et `BALL_HEIGHT - 1` ; seule la séquence d’attente VBL est inchangée, `MAIN_LOOP` incluant les appels de gestion de la raquette gauche.
 - [x] Seuil gauche corrigé pour rebondir dès X=7 et clamp à X=8.
+- [x] Déplacement vertical de la raquette gauche avec O/P, borné à Y=27–180 ; en butée basse, le bord bas atteint Y=189.
 
 ## Objectifs futurs — gameplay original
 - Remplacer les rebonds sur les murs par des collisions avec les deux raquettes et des buts.
-- Implémenter le contrôle au clavier des raquettes.
+- Implémenter le contrôle au clavier de la raquette droite.
 - Ajouter le système de score avec victoire à 11 points et écran de fin.

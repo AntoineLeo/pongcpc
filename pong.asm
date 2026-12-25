@@ -18,6 +18,11 @@ CENTER_Y_START     EQU 27
 CENTER_DOT_COUNT   EQU 33
 CENTER_DOT_HEIGHT  EQU 3
 CENTER_DOT_PERIOD  EQU 5
+CENTER_LAST_Y      EQU CENTER_Y_START + (CENTER_DOT_COUNT - 1) * CENTER_DOT_PERIOD + CENTER_DOT_HEIGHT - 1
+
+; La raquette couvre toute la hauteur matérialisée par la ligne centrale.
+RACKET_MIN_Y       EQU CENTER_Y_START
+RACKET_MAX_Y       EQU CENTER_LAST_Y - (RACKET_HEIGHT - 1)
 
 SCORE_L_X          EQU 43
 SCORE_R_X          EQU 125
@@ -80,6 +85,9 @@ MAIN_LOOP:
 
     ; --- Logique ---
     call ERASE_BALL
+    call ERASE_RACKET_L
+    call MOVE_RACKET_L
+    call DRAW_RACKET_L
     call UPDATE_POSITION
     call DRAW_BALL
 
@@ -255,10 +263,115 @@ SAVE_RECT:
 
 DRAW_RACKET_L:
     ld hl, RACKET_L_X
-    ld de, RACKET_L_Y
+    ld de, (RacketLY)
     ld b, RACKET_HEIGHT
     ld c, RACKET_WIDTH
     call PLOT_RECT
+    ret
+
+ERASE_RACKET_L:
+    ; X=24 et X=25 occupent le même octet Mode 0. La balle ayant déjà
+    ; été restaurée, effacer cet octet ne peut pas effacer la balle.
+    ld de, (RacketLY)
+    ld b, RACKET_HEIGHT
+.row_loop:
+    push bc
+    push de
+    ld hl, RACKET_L_X
+    call CALC_PIXEL_ADDRESS
+    ld (hl), 0
+    pop de
+    pop bc
+    inc e
+    djnz .row_loop
+    ret
+
+MOVE_RACKET_L:
+    push de                 ; E servira à conserver l’état de O
+
+    ; O : ligne 4, bit 2 (0 = touche pressée).
+    ld d, 4
+    call READ_KEY_LINE
+    and #04
+    ld e, a                 ; E = #00 si O pressée, #04 sinon
+
+    ; P : ligne 3, bit 3 (0 = touche pressée).
+    ld d, 3
+    call READ_KEY_LINE
+    and #08
+    ld b, a                 ; B = #00 si P pressée, #08 sinon
+
+    ; O+P simultanées : aucun déplacement, y compris aux bornes.
+    ld a, e
+    or b
+    jr z, .end
+
+    ; O seule : monter.
+    ld a, e
+    or a
+    jr z, .move_up
+
+    ; P seule : descendre. Si aucune touche n’est pressée, sortir.
+    ld a, b
+    or a
+    jr z, .move_down
+    jr .end
+
+.move_up:
+    ld hl, (RacketLY)
+    ld bc, RACKET_MIN_Y
+    or a
+    sbc hl, bc
+    jr nc, .up_in_range
+    ld hl, RACKET_MIN_Y
+    ld (RacketLY), hl
+    jr .end
+.up_in_range:
+    ld a, h
+    or l
+    jr z, .end
+    ld hl, (RacketLY)
+    dec hl
+    ld (RacketLY), hl
+    jr .end
+
+.move_down:
+    ld hl, (RacketLY)
+    ld bc, RACKET_MAX_Y
+    or a
+    sbc hl, bc
+    jr c, .down_in_range
+    ld hl, RACKET_MAX_Y
+    ld (RacketLY), hl
+    jr .end
+.down_in_range:
+    ld hl, (RacketLY)
+    inc hl
+    ld (RacketLY), hl
+.end:
+    pop de
+    ret
+
+READ_KEY_LINE:
+    ; D = ligne de la matrice (0–9), A = état des touches (0 = pressée).
+    ld bc, #F40E
+    out (c), c
+    ld bc, #F6C0
+    out (c), c
+    ld bc, #F600
+    out (c), c
+    ld bc, #F792
+    out (c), c
+    ld a, d
+    or #40              ; Mode PSG lecture + numéro de ligne
+    ld b, #F6
+    out (c), a
+    ld b, #F4
+    in a, (c)
+    ld bc, #F782        ; Restaurer le port A en sortie
+    out (c), c
+    ld bc, #F600
+    out (c), c
     ret
 
 DRAW_RACKET_R:
@@ -657,7 +770,7 @@ OldX:   dw 80
 OldY:   dw 100
 VelX:   dw 1
 VelY:   dw 1
-RacketLY:   dw 100
+RacketLY:   dw RACKET_L_Y
 RacketRY:   dw 100
 
 ; Balle 2 × 4 pixels CPC, 3 octets sauvegardés par pixel.
