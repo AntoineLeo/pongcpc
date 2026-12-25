@@ -26,9 +26,14 @@ RACKET_MAX_Y       EQU CENTER_LAST_Y - (RACKET_HEIGHT - 1)
 
 SCORE_L_X          EQU 43
 SCORE_R_X          EQU 125
+SCORE_R_TENS_X     EQU SCORE_R_X - 7       ; 118 : un pixel entre les chiffres
 SCORE_Y            EQU 37
 GLYPH_WIDTH        EQU 6
 GLYPH_HEIGHT       EQU 21
+MAX_RIGHT_SCORE    EQU 99
+
+; Sortie gauche : BallX < 8 termine la manche au lieu de rebondir.
+BALL_LEFT_GOAL_X   EQU 8
 
 ; Balle de 2 × 4 pixels CPC pour un rendu visuellement carré en Mode 0.
 BALL_WIDTH         EQU 2
@@ -58,6 +63,8 @@ START:
     xor a
     ld (RoundActive), a       ; 0 = manche inactive
     ld (SpaceWasPressed), a   ; 0 = aucun appui mémorisé
+    ld (SpaceWaitRelease), a  ; 0 = nouveau cycle de service accepté
+    ld (RightScore), a        ; score droit persistant initialisé uniquement ici
     ld sp, #C000        
     call INIT_TABLES
 
@@ -114,6 +121,29 @@ MAIN_LOOP:
     call READ_KEY_LINE
     and SPACE_MASK
     ; A = #00 si Espace est enfoncée, #80 si elle est relâchée.
+    ld e, a                 ; conserver l'état de la touche
+
+    ; Si Espace était maintenue au but, attendre d'abord son relâchement.
+    ; Cet état évite de transformer ce maintien en nouveau service.
+    ld a, (SpaceWaitRelease)
+    or a
+    jr z, .space_normal
+    ld a, e
+    or a
+    jr z, .space_wait_pressed
+    xor a
+    ld (SpaceWaitRelease), a
+    ld (SpaceWasPressed), a
+    jr .draw_ball           ; relâchement obligatoire, sans lancer
+
+.space_wait_pressed:
+    xor a
+    ld (SpaceWasPressed), a
+    jr .draw_ball           ; maintien après un but : ne pas mémoriser d'appui
+
+.space_normal:
+    ld a, e
+    or a
     jr z, .space_pressed
 
     ; Relâchée : ne lancer que si un appui a été mémorisé précédemment.
@@ -424,7 +454,7 @@ READ_KEY_LINE:
 
 DRAW_RACKET_R:
     ld hl, RACKET_R_X
-    ld de, RACKET_R_Y
+    ld de, (RacketRY)
     ld b, RACKET_HEIGHT
     ld c, RACKET_WIDTH
     call PLOT_RECT
@@ -450,15 +480,102 @@ DRAW_CENTER_LINE:
     ret
 
 DRAW_SCORES:
-    ; Score initial 0–0 ; la capture 0–1 est seulement une référence visuelle.
+    ; Le score gauche reste 0 pour cette demande.
     ld hl, SCORE_L_X
     ld de, SCORE_Y
     ld ix, ZERO_GLYPH
     call DRAW_GLYPH
+    jp DRAW_RIGHT_SCORE
+
+; Efface les deux zones du score droit ligne par ligne. Les masques
+; complémentaires préservent X=124 et X=131, qui partagent des octets
+; avec les glyphes. La raquette droite est restaurée après le redraw.
+CLEAR_RIGHT_SCORE:
+    ld e, SCORE_Y
+    ld b, GLYPH_HEIGHT
+.row_loop:
+    push bc
+    push de
+    ld hl, SCORE_R_TENS_X
+    call CALC_PIXEL_ADDRESS  ; HL = octet de X=118
+    ld a, (hl)
+    and #00                  ; effacement #FF sur X=118/119
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=120/121
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=122/123
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #AA                  ; conserve X=124, efface X=125
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=126/127
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #00                  ; X=128/129
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    and #55                  ; efface X=130, conserve X=131
+    ld (hl), a
+    pop de
+    pop bc
+    inc e
+    djnz .row_loop
+    ret
+
+; Dessine uniquement le score droit, sans effacer les anciens pixels.
+DRAW_RIGHT_SCORE:
+    ; RightScore est borné à 99 : la division par 10 ne peut donc
+    ; produire que des chiffres de 0 à 9.
+    ld a, (RightScore)
+    ld b, 0                 ; B = dizaines
+    cp 10
+    jr c, .right_units
+.right_tens_loop:
+    sub 10
+    inc b
+    cp 10
+    jr nc, .right_tens_loop
+
+    push af                 ; conserver les unités pendant le dessin
+    ld a, b
+    call SELECT_GLYPH
+    ld hl, SCORE_R_TENS_X
+    ld de, SCORE_Y
+    call DRAW_GLYPH
+    pop af
+
+.right_units:
+    call SELECT_GLYPH
     ld hl, SCORE_R_X
     ld de, SCORE_Y
-    ld ix, ZERO_GLYPH
     call DRAW_GLYPH
+    ret
+
+; A = chiffre de 0 à 9 ; sortie IX = glyphe correspondant.
+; Le bornage défensif garantit un index dans la table même si une donnée
+; est corrompue.
+SELECT_GLYPH:
+    cp 10
+    jr c, .valid_digit
+    ld a, 9
+.valid_digit:
+    ld c, a
+    ld b, 0
+    ld hl, GLYPH_OFFSETS
+    add hl, bc
+    ld c, (hl)
+    ld b, 0
+    ld ix, GLYPH_TABLE
+    add ix, bc
     ret
 
 ; Dessine un glyphe de GLYPH_WIDTH × GLYPH_HEIGHT pixels.
@@ -562,15 +679,14 @@ UPDATE_POSITION:
     jr .update_y
 
 .test_left_wall:
-    ; Puis du mur gauche / repli si la raquette sera manquée.
+    ; Sortie gauche : but pour le joueur droit, sans rebond ni clamp.
     ld hl, (BallX)
-    ld bc, 8
+    ld bc, BALL_LEFT_GOAL_X
     or a
     sbc hl, bc
     jr nc, .update_y
-    call NEGATE_VEL_X
-    ld hl, 8
-    ld (BallX), hl
+    call SCORE_RIGHT_GOAL
+    ret                     ; aucune physique après le reset
 
 .update_y:
     ; Résolution des murs bas puis haut sur la position intégrée.
@@ -597,6 +713,54 @@ UPDATE_POSITION:
 .collision:
     ; Seule la position finale post-clamps est affichée et testée.
     call CHECK_LEFT_COLLISION
+    ret
+
+SCORE_RIGHT_GOAL:
+    ; Un seul point par sortie gauche, avec saturation à 99.
+    ld a, (RightScore)
+    cp MAX_RIGHT_SCORE
+    jr nc, .score_saturated
+    inc a
+    ld (RightScore), a
+.score_saturated:
+
+    ; La manche suivante attend un nouveau service.
+    xor a
+    ld (RoundActive), a
+    ld (SpaceWasPressed), a
+
+    ; Si Espace est encore enfoncée, exiger d'abord son relâchement.
+    ; Sinon un nouveau cycle appui -> relâchement pourra la lancer.
+    ld d, SPACE_LINE
+    call READ_KEY_LINE
+    and SPACE_MASK
+    jr z, .space_held_at_goal
+    xor a
+    ld (SpaceWaitRelease), a
+    jr .reset_positions
+.space_held_at_goal:
+    ld a, 1
+    ld (SpaceWaitRelease), a
+
+.reset_positions:
+    ld hl, 80
+    ld (BallX), hl
+    ld (PrevBallX), hl
+    ld (OldX), hl
+    ld hl, 100
+    ld (BallY), hl
+    ld (OldY), hl
+    ld hl, 1
+    ld (VelX), hl
+    ld (PrevVelX), hl
+    ld (VelY), hl
+
+    ; Mise à jour ciblée du score droit. La ligne et les raquettes ne sont
+    ; pas effacées ; la raquette droite est restaurée après les glyphes
+    ; si elle chevauche leur zone. MAIN_LOOP dessinera la balle une fois.
+    call CLEAR_RIGHT_SCORE
+    call DRAW_RIGHT_SCORE
+    call DRAW_RACKET_R
     ret
 
 CHECK_LEFT_COLLISION:
@@ -872,6 +1036,8 @@ INIT_TABLES:
 ; relâchement qui lance la manche ; il n'est plus lu une fois RoundActive=1.
 RoundActive: db 0
 SpaceWasPressed: db 0
+SpaceWaitRelease: db 0
+RightScore: defs 1             ; initialisé à 0 dans START uniquement
 
 BallX:  dw 80
 BallY:  dw 100
@@ -883,7 +1049,7 @@ PrevVelX:  dw 1
 VelX:   dw 1
 VelY:   dw 1
 RacketLY:   dw RACKET_L_Y
-RacketRY:   dw 100
+RacketRY:   dw RACKET_R_Y  ; position initiale conservée, position courante entre les buts
 RacketTestMin: dw 0
 RacketTestMax: dw 0
 
@@ -891,14 +1057,101 @@ RacketTestMax: dw 0
 SaveBuffer: defs BALL_WIDTH * BALL_HEIGHT * 3
 GlyphRow:   defs 1
 
-; Glyphe bloc « 0 » de 6 × 21 pixels, bits alignés à gauche.
-; Côtés de 2 pixels (#CC = 110011) et barres haut/bas de 3 pixels (#FC).
+; Glyphes bloc de 6 × 21 pixels, bits alignés à gauche.
+; Chaque bande de 3 lignes est répétée trois fois. Les offsets sont en octets.
+GLYPH_TABLE:
 ZERO_GLYPH:
-    db #FC, #FC, #FC       ; 3 lignes de barre haute
-    db #CC, #CC, #CC, #CC, #CC
-    db #CC, #CC, #CC, #CC, #CC
-    db #CC, #CC, #CC, #CC, #CC
-    db #FC, #FC, #FC       ; 3 lignes de barre basse
+    db #FC, #FC, #FC       ; 0 : barre haute
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #FC, #FC, #FC       ; barre basse
+
+ONE_GLYPH:
+    db #30, #30, #30       ; 1
+    db #30, #30, #30
+    db #30, #30, #30
+    db #30, #30, #30
+    db #30, #30, #30
+    db #30, #30, #30
+    db #FC, #FC, #FC
+
+TWO_GLYPH:
+    db #FC, #FC, #FC       ; 2
+    db #0C, #0C, #0C
+    db #FC, #FC, #FC
+    db #C0, #C0, #C0
+    db #C0, #C0, #C0
+    db #C0, #C0, #C0
+    db #FC, #FC, #FC
+
+THREE_GLYPH:
+    db #FC, #FC, #FC       ; 3
+    db #0C, #0C, #0C
+    db #FC, #FC, #FC
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #FC, #FC, #FC
+
+FOUR_GLYPH:
+    db #C0, #C0, #C0       ; 4
+    db #CC, #CC, #CC
+    db #FC, #FC, #FC
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+
+FIVE_GLYPH:
+    db #FC, #FC, #FC       ; 5
+    db #C0, #C0, #C0
+    db #FC, #FC, #FC
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #FC, #FC, #FC
+
+SIX_GLYPH:
+    db #FC, #FC, #FC       ; 6
+    db #C0, #C0, #C0
+    db #FC, #FC, #FC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #FC, #FC, #FC
+
+SEVEN_GLYPH:
+    db #FC, #FC, #FC       ; 7
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+
+EIGHT_GLYPH:
+    db #FC, #FC, #FC       ; 8
+    db #CC, #CC, #CC
+    db #FC, #FC, #FC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #CC, #CC, #CC
+    db #FC, #FC, #FC
+
+NINE_GLYPH:
+    db #FC, #FC, #FC       ; 9
+    db #CC, #CC, #CC
+    db #FC, #FC, #FC
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #0C, #0C, #0C
+    db #FC, #FC, #FC
+
+GLYPH_OFFSETS:
+    db 0, 21, 42, 63, 84, 105, 126, 147, 168, 189
 
     ALIGN 256
 TABLE_Y_L:  defs 200
