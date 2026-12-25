@@ -3,6 +3,38 @@
 
     ORG #4000
 
+; --------------------------------------------------
+; Constantes de rendu visuel (coordonnées en pixels CPC)
+; --------------------------------------------------
+RACKET_WIDTH       EQU 2
+RACKET_HEIGHT      EQU 10
+RACKET_L_X         EQU 24
+RACKET_R_X         EQU 126
+RACKET_L_Y         EQU 109
+RACKET_R_Y         EQU 140
+
+CENTER_X           EQU 75
+CENTER_Y_START     EQU 27
+CENTER_DOT_COUNT   EQU 33
+CENTER_DOT_HEIGHT  EQU 3
+CENTER_DOT_PERIOD  EQU 5
+
+SCORE_L_X          EQU 43
+SCORE_R_X          EQU 125
+SCORE_Y            EQU 37
+GLYPH_WIDTH        EQU 6
+GLYPH_HEIGHT       EQU 21
+
+; Balle de 2 × 4 pixels CPC pour un rendu visuellement carré en Mode 0.
+BALL_WIDTH         EQU 2
+BALL_HEIGHT        EQU 4
+
+; Coordonnées maximales du coin supérieur gauche pour conserver les bords
+; occupés à X=152 et Y=174 : compenser BALL_WIDTH - 1 à droite et
+; BALL_HEIGHT - 1 en bas.
+BALL_RIGHT_LIMIT   EQU 152 - (BALL_WIDTH - 1)
+BALL_BOTTOM_LIMIT  EQU 174 - (BALL_HEIGHT - 1)
+
 START:
     di
     ld sp, #C000        
@@ -32,8 +64,10 @@ START:
 
     ; --- Initialisation Jeu ---
     call CLS            ; Effacer la VRAM (Important !)
-    call DRAW_BOUNDARIES
+    call DRAW_CENTER_LINE
     call DRAW_RACKET_L
+    call DRAW_RACKET_R
+    call DRAW_SCORES
     call DRAW_BALL      ; Dessine la balle initiale
 
 MAIN_LOOP:
@@ -175,35 +209,147 @@ PLOT_FULL_BYTE:
     ld (hl), #FF 
     ret
 
-DRAW_RACKET_L:
-    ; Raquette gauche statique : 8 pixels de large (4 octets), 8 lignes.
-    ld b, 8
-    ld de, (RacketLY)
-.row_loop:
-    push bc
-    ld hl, 8               ; X pixel ; PLOT_FULL_BYTE calcule X/2
-    ld c, 4                ; 4 octets = 8 pixels
-.col_loop:
+; -------------------------------------------
+; Rectangles de pixels Mode 0
+; HL = X, DE = Y, B = hauteur, C = largeur
+; -------------------------------------------
+PLOT_RECT:
+    push ix
     push hl
-    push bc
-    call PLOT_FULL_BYTE
-    pop bc
+    pop ix                 ; IX = X de départ de chaque ligne
+.row_loop:
+    push bc                ; Conserver hauteur et largeur
+    push ix
     pop hl
-    dec c
-    jr z, .row_done
+.col_loop:
+    call PLOT_PIXEL
     inc hl
-    inc hl                 ; Avancer de 2 pixels = 1 octet en Mode 0
-    jr .col_loop
-.row_done:
+    dec c
+    jr nz, .col_loop
     pop bc
     inc de
     djnz .row_loop
+    pop ix
+    ret
+
+; Sauvegarde toutes les pixels d'un rectangle avant tout dessin.
+; IX pointe sur le tampon ; chaque pixel occupe 3 octets : adresse (2) + données (1).
+SAVE_RECT:
+    push iy
+    push hl
+    pop iy                 ; IY = X de départ de chaque ligne
+.row_loop:
+    push bc
+    push iy
+    pop hl
+.col_loop:
+    call SAVE_PIXEL
+    inc hl
+    dec c
+    jr nz, .col_loop
+    pop bc
+    inc de
+    djnz .row_loop
+    pop iy
+    ret
+
+DRAW_RACKET_L:
+    ld hl, RACKET_L_X
+    ld de, RACKET_L_Y
+    ld b, RACKET_HEIGHT
+    ld c, RACKET_WIDTH
+    call PLOT_RECT
+    ret
+
+DRAW_RACKET_R:
+    ld hl, RACKET_R_X
+    ld de, RACKET_R_Y
+    ld b, RACKET_HEIGHT
+    ld c, RACKET_WIDTH
+    call PLOT_RECT
+    ret
+
+DRAW_CENTER_LINE:
+    ; Points verticaux : 1 pixel de large, 3 pixels de haut, tous les 5 pixels.
+    ld de, CENTER_Y_START
+    ld b, CENTER_DOT_COUNT
+.dot_loop:
+    push bc
+    push de
+    ld hl, CENTER_X
+    ld b, CENTER_DOT_HEIGHT
+    ld c, 1
+    call PLOT_RECT
+    pop de
+    pop bc
+    ld a, e
+    add a, CENTER_DOT_PERIOD
+    ld e, a
+    djnz .dot_loop
+    ret
+
+DRAW_SCORES:
+    ; Score initial 0–0 ; la capture 0–1 est seulement une référence visuelle.
+    ld hl, SCORE_L_X
+    ld de, SCORE_Y
+    ld ix, ZERO_GLYPH
+    call DRAW_GLYPH
+    ld hl, SCORE_R_X
+    ld de, SCORE_Y
+    ld ix, ZERO_GLYPH
+    call DRAW_GLYPH
+    ret
+
+; Dessine un glyphe de GLYPH_WIDTH × GLYPH_HEIGHT pixels.
+; HL = X, DE = Y, IX = pointeur sur les lignes du glyphe.
+DRAW_GLYPH:
+    push ix
+    push iy
+    push hl
+    pop iy                 ; IY = X de départ
+    ld b, GLYPH_HEIGHT
+.row_loop:
+    push bc
+    ld a, (ix+0)
+    ld (GlyphRow), a
+    ld c, GLYPH_WIDTH
+    push iy
+    pop hl
+.col_loop:
+    ld a, (GlyphRow)
+    and #80                ; Bit de poids fort = colonne courante
+    jr z, .skip_pixel
+    call PLOT_PIXEL
+.skip_pixel:
+    ld a, (GlyphRow)
+    add a, a               ; Passe à la colonne suivante
+    ld (GlyphRow), a
+    inc hl
+    dec c
+    jr nz, .col_loop
+    pop bc
+    inc de
+    inc ix
+    djnz .row_loop
+    pop iy
+    pop ix
     ret
 
 ERASE_BALL:
-    ld hl, (OldX)
-    ld de, (OldY)
-    call PLOT_PIXEL_XOR
+    ; Restaurer les octets sauvegardés avant le dessin de la balle.
+    ; Cela préserve exactement la ligne, les raquettes et les scores,
+    ; y compris lorsque la balle les chevauche.
+    ld ix, SaveBuffer
+    ld b, BALL_WIDTH * BALL_HEIGHT
+.restore_pixel:
+    ld l, (ix+0)
+    ld h, (ix+1)
+    ld a, (ix+2)
+    ld (hl), a
+    inc ix
+    inc ix
+    inc ix
+    djnz .restore_pixel
     ret
 
 DRAW_BALL:
@@ -211,7 +357,19 @@ DRAW_BALL:
     ld de, (BallY)
     ld (OldX), hl
     ld (OldY), de
-    call PLOT_PIXEL_XOR
+
+    ; Sauvegarder d'abord toute la zone avant le dessin.
+    ld b, BALL_HEIGHT
+    ld c, BALL_WIDTH
+    ld ix, SaveBuffer
+    call SAVE_RECT
+
+    ; Puis dessiner la balle blanche avec le masque Mode 0 approprié.
+    ld hl, (OldX)
+    ld de, (OldY)
+    ld b, BALL_HEIGHT
+    ld c, BALL_WIDTH
+    call PLOT_RECT
     ret
 
 UPDATE_POSITION:
@@ -221,23 +379,24 @@ UPDATE_POSITION:
     add hl, de
     ld (BallX), hl
 
-    ; Check X Max (Mur à 153)
-    ld bc, 153
+    ; Check X Max : le bord droit occupé ne doit pas dépasser 152.
+    ; Le test compense BALL_WIDTH - 1 sur le coin supérieur gauche.
+    ld bc, BALL_RIGHT_LIMIT + 1
     or a
     sbc hl, bc
     jr c, .test_left
 
     ; Rebond Droite
     call NEGATE_VEL_X
-    ld hl, 152
+    ld hl, BALL_RIGHT_LIMIT
     ld (BallX), hl
     jr .update_y
 
 .test_left:
-    ; Check X Min (Mur à 7)
+    ; Check X Min : X=7 doit rebondir ; mur gauche aux pixels 6/7, clamp à 8.
     ld hl, (BallX)
     
-    ld bc, 7
+    ld bc, 8
     or a
     sbc hl, bc
     jr nc, .update_y 
@@ -255,15 +414,16 @@ UPDATE_POSITION:
     add hl, de
     ld (BallY), hl
 
-    ; Check Y Max (Mur à 175)
-    ld bc, 175
+    ; Check Y Max : le bord bas occupé ne doit pas dépasser 174.
+    ; Le test compense BALL_HEIGHT - 1 sur le coin supérieur gauche.
+    ld bc, BALL_BOTTOM_LIMIT + 1
     or a
     sbc hl, bc
     jr c, .test_top
 
     ; Rebond Bas
     call NEGATE_VEL_Y
-    ld hl, 174
+    ld hl, BALL_BOTTOM_LIMIT
     ld (BallY), hl
     jr .end_update
 
@@ -302,6 +462,93 @@ NEG_HL:
     ld a, 0
     sbc a, h
     ld h, a
+    ret
+
+; -------------------------------------------
+; Calcul d'une adresse pixel Mode 0
+; HL = X (0-159), DE = Y (0-199)
+; Sortie : HL = adresse VRAM, A = masque #AA/#55
+; Les immediats LD H/L sont volontairement auto-modifiés.
+; -------------------------------------------
+CALC_PIXEL_ADDRESS:
+    push hl         ; Save X
+
+    ; Calcul adresse de la ligne Y via les tables entrelacées.
+    ld a, e
+    ld hl, TABLE_Y_L
+    ld c, a
+    ld b, 0
+    add hl, bc
+    ld a, (hl)
+    ld (PIXEL_ADR_L+1), a
+
+    ld hl, TABLE_Y_H
+    add hl, bc
+    ld a, (hl)
+    ld (PIXEL_ADR_H+1), a
+
+    ; Calcul de l'offset X / 2.
+    pop hl          ; Restore X
+    push hl
+    ld b, h
+    ld c, l
+    srl b
+    rr c            ; BC = Offset
+
+PIXEL_ADR_H:
+    ld h, 0         ; Self-modified
+PIXEL_ADR_L:
+    ld l, 0         ; Self-modified
+    add hl, bc
+
+    ; Sélection du masque du pixel pair/impair dans l'octet Mode 0.
+    pop bc
+    ld a, c
+    and 1
+    ld de, TABLE_PIXEL_MASK
+    ld c, a
+    ld b, 0
+    ex de, hl
+    add hl, bc
+    ld a, (hl)
+    ex de, hl       ; HL = adresse VRAM, A = masque
+    ret
+
+; Dessine un pixel blanc sans modifier l'autre pixel de l'octet.
+; Conserve HL, DE, BC et AF pour les boucles de dessin.
+PLOT_PIXEL:
+    push af
+    push bc
+    push de
+    push hl
+    call CALC_PIXEL_ADDRESS
+    or (hl)         ; Encre blanche = tous les bits du pixel à 1
+    ld (hl), a
+    pop hl
+    pop de
+    pop bc
+    pop af
+    ret
+
+; Sauvegarde un pixel : adresse VRAM (2 octets) + octet d'origine (1).
+; IX avance de 3 octets ; les registres d'entrée sont conservés.
+SAVE_PIXEL:
+    push af
+    push bc
+    push de
+    push hl
+    call CALC_PIXEL_ADDRESS
+    ld (ix+0), l
+    ld (ix+1), h
+    ld a, (hl)
+    ld (ix+2), a
+    inc ix
+    inc ix
+    inc ix
+    pop hl
+    pop de
+    pop bc
+    pop af
     ret
 
 ; -------------------------------------------
@@ -412,6 +659,19 @@ VelX:   dw 1
 VelY:   dw 1
 RacketLY:   dw 100
 RacketRY:   dw 100
+
+; Balle 2 × 4 pixels CPC, 3 octets sauvegardés par pixel.
+SaveBuffer: defs BALL_WIDTH * BALL_HEIGHT * 3
+GlyphRow:   defs 1
+
+; Glyphe bloc « 0 » de 6 × 21 pixels, bits alignés à gauche.
+; Côtés de 2 pixels (#CC = 110011) et barres haut/bas de 3 pixels (#FC).
+ZERO_GLYPH:
+    db #FC, #FC, #FC       ; 3 lignes de barre haute
+    db #CC, #CC, #CC, #CC, #CC
+    db #CC, #CC, #CC, #CC, #CC
+    db #CC, #CC, #CC, #CC, #CC
+    db #FC, #FC, #FC       ; 3 lignes de barre basse
 
     ALIGN 256
 TABLE_Y_L:  defs 200
