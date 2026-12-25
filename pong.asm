@@ -8,6 +8,7 @@
 ; --------------------------------------------------
 RACKET_WIDTH       EQU 2
 RACKET_HEIGHT      EQU 10
+RACKET_STEP        EQU 2           ; Déplacement vertical en pixels par frame
 RACKET_L_X         EQU 24
 RACKET_R_X         EQU 126
 RACKET_L_Y         EQU 109
@@ -440,7 +441,7 @@ MOVE_RACKET_L:
 
 .move_up:
     ld hl, (RacketLY)
-    ld bc, RACKET_MIN_Y
+    ld bc, RACKET_MIN_Y + RACKET_STEP
     or a
     sbc hl, bc
     jr nc, .up_in_range
@@ -448,17 +449,16 @@ MOVE_RACKET_L:
     ld (RacketLY), hl
     jr .end
 .up_in_range:
-    ld a, h
-    or l
-    jr z, .end
     ld hl, (RacketLY)
-    dec hl
+    ld bc, RACKET_STEP
+    or a
+    sbc hl, bc
     ld (RacketLY), hl
     jr .end
 
 .move_down:
     ld hl, (RacketLY)
-    ld bc, RACKET_MAX_Y
+    ld bc, RACKET_MAX_Y - RACKET_STEP
     or a
     sbc hl, bc
     jr c, .down_in_range
@@ -467,7 +467,8 @@ MOVE_RACKET_L:
     jr .end
 .down_in_range:
     ld hl, (RacketLY)
-    inc hl
+    ld bc, RACKET_STEP
+    add hl, bc
     ld (RacketLY), hl
 .end:
     pop de
@@ -506,7 +507,7 @@ MOVE_RACKET_R:
 
 .move_up:
     ld hl, (RacketRY)
-    ld bc, RACKET_MIN_Y
+    ld bc, RACKET_MIN_Y + RACKET_STEP
     or a
     sbc hl, bc
     jr nc, .up_in_range
@@ -514,17 +515,16 @@ MOVE_RACKET_R:
     ld (RacketRY), hl
     jr .end
 .up_in_range:
-    ld a, h
-    or l
-    jr z, .end
     ld hl, (RacketRY)
-    dec hl
+    ld bc, RACKET_STEP
+    or a
+    sbc hl, bc
     ld (RacketRY), hl
     jr .end
 
 .move_down:
     ld hl, (RacketRY)
-    ld bc, RACKET_MAX_Y
+    ld bc, RACKET_MAX_Y - RACKET_STEP
     or a
     sbc hl, bc
     jr c, .down_in_range
@@ -533,7 +533,8 @@ MOVE_RACKET_R:
     jr .end
 .down_in_range:
     ld hl, (RacketRY)
-    inc hl
+    ld bc, RACKET_STEP
+    add hl, bc
     ld (RacketRY), hl
 .end:
     pop de
