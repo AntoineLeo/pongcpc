@@ -34,6 +34,14 @@ GLYPH_HEIGHT       EQU 21
 BALL_WIDTH         EQU 2
 BALL_HEIGHT        EQU 4
 
+; Limites logiques pour la collision frontale avec la raquette gauche.
+; Les rectangles sont inclusifs : les contacts sur leurs bords comptent.
+RACKET_L_RIGHT        EQU RACKET_L_X + RACKET_WIDTH - 1       ; 25
+RACKET_L_FRONT_X      EQU RACKET_L_X + RACKET_WIDTH           ; 26
+BALL_LEFT_OVERLAP_MIN EQU RACKET_L_X - (BALL_WIDTH - 1)       ; 23
+; Centre précédent de la balle au centre ou à droite de celui de la raquette :
+; avec deux largeurs de 2 pixels, cela équivaut à PrevBallX >= RACKET_L_X (24).
+
 ; Coordonnées maximales du coin supérieur gauche pour conserver les bords
 ; occupés à X=152 et Y=174 : compenser BALL_WIDTH - 1 à droite et
 ; BALL_HEIGHT - 1 en bas.
@@ -486,74 +494,130 @@ DRAW_BALL:
     ret
 
 UPDATE_POSITION:
-    ; X
+    ; Sauvegarder X et VelX avant intégration et rebonds muraux.
+    ld hl, (BallX)
+    ld (PrevBallX), hl
+    ld hl, (VelX)
+    ld (PrevVelX), hl
+
+    ; Intégrer les positions, sans collision ni clamp anticipé.
     ld hl, (BallX)
     ld de, (VelX)
     add hl, de
     ld (BallX), hl
-
-    ; Check X Max : le bord droit occupé ne doit pas dépasser 152.
-    ; Le test compense BALL_WIDTH - 1 sur le coin supérieur gauche.
-    ld bc, BALL_RIGHT_LIMIT + 1
-    or a
-    sbc hl, bc
-    jr c, .test_left
-
-    ; Rebond Droite
-    call NEGATE_VEL_X
-    ld hl, BALL_RIGHT_LIMIT
-    ld (BallX), hl
-    jr .update_y
-
-.test_left:
-    ; Check X Min : X=7 doit rebondir ; mur gauche aux pixels 6/7, clamp à 8.
-    ld hl, (BallX)
-    
-    ld bc, 8
-    or a
-    sbc hl, bc
-    jr nc, .update_y 
-
-.do_bounce_left:
-    ; Rebond Gauche
-    call NEGATE_VEL_X
-    ld hl, 8
-    ld (BallX), hl
-
-.update_y:
-    ; Y
     ld hl, (BallY)
     ld de, (VelY)
     add hl, de
     ld (BallY), hl
 
-    ; Check Y Max : le bord bas occupé ne doit pas dépasser 174.
-    ; Le test compense BALL_HEIGHT - 1 sur le coin supérieur gauche.
+    ; Résolution d'abord du mur droit.
+    ld hl, (BallX)
+    ld bc, BALL_RIGHT_LIMIT + 1
+    or a
+    sbc hl, bc
+    jr c, .test_left_wall
+    call NEGATE_VEL_X
+    ld hl, BALL_RIGHT_LIMIT
+    ld (BallX), hl
+    jr .update_y
+
+.test_left_wall:
+    ; Puis du mur gauche / repli si la raquette sera manquée.
+    ld hl, (BallX)
+    ld bc, 8
+    or a
+    sbc hl, bc
+    jr nc, .update_y
+    call NEGATE_VEL_X
+    ld hl, 8
+    ld (BallX), hl
+
+.update_y:
+    ; Résolution des murs bas puis haut sur la position intégrée.
+    ld hl, (BallY)
     ld bc, BALL_BOTTOM_LIMIT + 1
     or a
     sbc hl, bc
     jr c, .test_top
-
-    ; Rebond Bas
     call NEGATE_VEL_Y
     ld hl, BALL_BOTTOM_LIMIT
     ld (BallY), hl
-    jr .end_update
+    jr .collision
 
 .test_top:
-    ; Check Y Min (Mur à 25)
     ld hl, (BallY)
     ld bc, 26
     or a
     sbc hl, bc
-    jr nc, .end_update
-
-    ; Rebond Haut
+    jr nc, .collision
     call NEGATE_VEL_Y
     ld hl, 26
     ld (BallY), hl
 
-.end_update:
+.collision:
+    ; Seule la position finale post-clamps est affichée et testée.
+    call CHECK_LEFT_COLLISION
+    ret
+
+CHECK_LEFT_COLLISION:
+    ; La direction utilisée est celle d'avant les rebonds muraux.
+    ld hl, (PrevVelX)
+    ld a, h
+    and #80
+    jp z, .no_hit
+
+    ; Centre précédent de la balle au centre ou à droite de celui de la
+    ; raquette. Pour deux largeurs de 2 pixels : PrevBallX >= RACKET_L_X (24).
+    ld hl, (PrevBallX)
+    ld bc, RACKET_L_X
+    or a
+    sbc hl, bc
+    jp c, .no_hit
+
+    ; AABB horizontal final inclusif : BallX dans [23..25].
+    ld hl, (BallX)
+    ld bc, RACKET_L_FRONT_X
+    or a
+    sbc hl, bc
+    jp nc, .no_hit
+    ld hl, (BallX)
+    ld bc, BALL_LEFT_OVERLAP_MIN
+    or a
+    sbc hl, bc
+    jp c, .no_hit
+
+    ; AABB vertical final inclusif avec la raquette courante.
+    ld hl, (RacketLY)
+    ld bc, BALL_HEIGHT - 1
+    or a
+    sbc hl, bc
+    ld (RacketTestMin), hl  ; RacketLY - (BALL_HEIGHT - 1)
+    ld hl, (RacketLY)
+    ld bc, RACKET_HEIGHT - 1
+    add hl, bc
+    ld (RacketTestMax), hl  ; RacketLY + RACKET_HEIGHT - 1
+
+    ld hl, (BallY)
+    ld de, (RacketTestMin)
+    or a
+    sbc hl, de
+    jp c, .no_hit           ; au-dessus
+    ld hl, (RacketTestMax)
+    ld de, (BallY)
+    or a
+    sbc hl, de
+    jp c, .no_hit           ; au-dessous
+
+    ; Impact : X=26 et VelX positive dérivée de PrevVelX.
+    ; BallY et VelY, déjà résolus par les murs, ne sont pas modifiés ici.
+    ld hl, (PrevVelX)
+    call NEG_HL
+    ld (VelX), hl
+    ld hl, RACKET_L_FRONT_X
+    ld (BallX), hl
+    ret
+
+.no_hit:
     ret
 
 NEGATE_VEL_X:
@@ -768,10 +832,15 @@ BallX:  dw 80
 BallY:  dw 100
 OldX:   dw 80
 OldY:   dw 100
+; Position X et vélocité X précédentes pour le test frontal post-clamps.
+PrevBallX: dw 80
+PrevVelX:  dw 1
 VelX:   dw 1
 VelY:   dw 1
 RacketLY:   dw RACKET_L_Y
 RacketRY:   dw 100
+RacketTestMin: dw 0
+RacketTestMax: dw 0
 
 ; Balle 2 × 4 pixels CPC, 3 octets sauvegardés par pixel.
 SaveBuffer: defs BALL_WIDTH * BALL_HEIGHT * 3
