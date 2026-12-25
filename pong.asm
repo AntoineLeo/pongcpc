@@ -34,6 +34,10 @@ GLYPH_HEIGHT       EQU 21
 BALL_WIDTH         EQU 2
 BALL_HEIGHT        EQU 4
 
+; Matrice clavier CPC : Espace = ligne 5, bit 7, actif à 0.
+SPACE_LINE         EQU 5
+SPACE_MASK         EQU #80       ; 0 = enfoncée, 1 = relâchée
+
 ; Limites logiques pour la collision frontale avec la raquette gauche.
 ; Les rectangles sont inclusifs : les contacts sur leurs bords comptent.
 RACKET_L_RIGHT        EQU RACKET_L_X + RACKET_WIDTH - 1       ; 25
@@ -50,6 +54,10 @@ BALL_BOTTOM_LIMIT  EQU 174 - (BALL_HEIGHT - 1)
 
 START:
     di
+    ; Initialiser explicitement l'attente du service au tennis.
+    xor a
+    ld (RoundActive), a       ; 0 = manche inactive
+    ld (SpaceWasPressed), a   ; 0 = aucun appui mémorisé
     ld sp, #C000        
     call INIT_TABLES
 
@@ -96,7 +104,39 @@ MAIN_LOOP:
     call ERASE_RACKET_L
     call MOVE_RACKET_L
     call DRAW_RACKET_L
+    ; Une fois la manche lancée, la physique ne dépend plus d'Espace.
+    ld a, (RoundActive)
+    or a
+    jr nz, .update_position
+
+    ; Manche inactive : lire Espace après les appels de la raquette.
+    ld d, SPACE_LINE
+    call READ_KEY_LINE
+    and SPACE_MASK
+    ; A = #00 si Espace est enfoncée, #80 si elle est relâchée.
+    jr z, .space_pressed
+
+    ; Relâchée : ne lancer que si un appui a été mémorisé précédemment.
+    ld a, (SpaceWasPressed)
+    or a
+    jr z, .draw_ball       ; relâchement initial : ne rien lancer
+
+    ; Front enfoncée -> relâchée : lancer dès cette frame.
+    ld a, 1
+    ld (RoundActive), a
+    xor a
+    ld (SpaceWasPressed), a
+    jr .update_position
+
+.space_pressed:
+    ; Appui mémorisé, mais aucune physique tant qu'Espace reste enfoncée.
+    ld a, 1
+    ld (SpaceWasPressed), a
+    jr .draw_ball
+
+.update_position:
     call UPDATE_POSITION
+.draw_ball:
     call DRAW_BALL
 
     jp MAIN_LOOP
@@ -827,6 +867,11 @@ INIT_TABLES:
 ; -------------------------------------------
 ; DATA
 ; -------------------------------------------
+
+; Manche inactive au départ. SpaceWasPressed mémorise l'appui jusqu'au
+; relâchement qui lance la manche ; il n'est plus lu une fois RoundActive=1.
+RoundActive: db 0
+SpaceWasPressed: db 0
 
 BallX:  dw 80
 BallY:  dw 100
