@@ -384,6 +384,8 @@ OldX:   dw 80
 OldY:   dw 100
 VelX:   dw 1
 VelY:   dw 1
+RacketLY:   dw 100
+RacketRY:   dw 100
 
     ALIGN 256
 TABLE_Y_L:  defs 200
