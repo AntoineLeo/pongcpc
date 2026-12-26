@@ -6,7 +6,7 @@ Le Pong utilise un page flipping matériel à deux buffers, sans copie pleine im
 
 - Buffer physique A : `#4000-#7FFF`.
 - Buffer physique B : `#C000-#FFFF`.
-- Code et données : `ORG #8000`, dans la banque 2 non remappée par les configurations utilisées. Le binaire final fait 11 666 octets et occupe `#8000-#AD91`.
+- Code et données : `ORG #8000`, dans la banque 2 non remappée par les configurations utilisées. Le binaire final fait 13 202 octets et occupe `#8000-#B391`.
 - Pile : `SP=#3F00` au départ, avec marge sous `#4000`.
 
 ### ROM basse et pile
@@ -41,12 +41,13 @@ La documentation locale `cours/CRTC_SplitScreen.md` indique que l'offset n'est p
 
 1. Attendre la VBL via le PPI `#F5`.
 2. Appeler `FLIP_BUFFER` : afficher le buffer terminé et sélectionner l'autre pour l'écriture.
-3. Lire les contrôles et mettre à jour les positions globales des raquettes.
-4. Gérer le service Espace et appeler `UPDATE_POSITION` une seule fois lorsque la manche est active.
+3. Appeler `UPDATE_AUDIO` une fois pour faire avancer l'enveloppe logicielle.
+4. Si `MatchOver` est actif, les raquettes, la balle et la physique sont figées ; seules la gestion d'Espace et le rendu/réconciliation des buffers restent actifs. Sinon, lire les contrôles, déplacer les raquettes, gérer le service et appeler `UPDATE_POSITION` une seule fois lorsque la manche est active.
 5. Rendre dans le buffer caché :
    - `ERASE_BALL` avec le tampon de sauvegarde de CE buffer ;
    - `ERASE_RACKET_L/R` avec les anciennes positions de CE buffer ;
    - `SYNC_SCORES` pour réconcilier les valeurs et la visibilité des scores ;
+   - `SYNC_MESSAGES` pour réconcilier `YOU WIN`/`YOU LOSE` dans CE buffer ;
    - `RESTORE_RIGHT_UNITS_IF_OVERLAP` avec l'ancienne position droite de CE buffer ;
    - dessin des raquettes actuelles, puis `DRAW_BALL` ;
    - `SAVE_CURRENT_RACKET_POSITIONS` pour le prochain passage de CE buffer.
@@ -56,7 +57,7 @@ La ligne centrale est initialisée dans les deux buffers et n'est pas redessiné
 
 ## États propres à chaque buffer
 
-`IY` pointe sur une structure de **32 octets** appartenant au buffer en cours d'écriture :
+`IY` pointe sur une structure de **34 octets** appartenant au buffer en cours d'écriture :
 
 | Offset | Contenu |
 | :--- | :--- |
@@ -67,6 +68,8 @@ La ligne centrale est initialisée dans les deux buffers et n'est pas redessiné
 | 29 | Valeur du score droit réellement rendue |
 | 30 | Visibilité des scores dans CE buffer (1 = visibles, 0 = masqués) |
 | 31 | Nombre d'entrées de sauvegarde de la balle : 4 si `BallX` est pair, 8 s'il est impair |
+| 32 | Message gauche réellement rendu : 0 = absent, 1 = `YOU WIN`, 2 = `YOU LOSE` |
+| 33 | Message droit réellement rendu, avec les mêmes codes |
 
 Il existe `BufferStateA` et `BufferStateB`. Pour une balle paire, une entrée de 3 octets est sauvegardée par ligne ; pour une balle impaire, deux entrées sont sauvegardées par ligne. `ERASE_BALL` utilise le nombre stocké dans l'état du buffer, donc les fonds et les adresses restent propres à chaque image.
 
@@ -87,9 +90,9 @@ Test avec les deux buffers remplis de `#FF` : le second `CLS` est noir et l'imag
 
 ## Validation et limites de performance
 
-- RASM assemble `pong.asm` en `pong.bin` (**11 666 octets**) avec `ORG #8000`; le binaire occupe `#8000-#AD91` et a été chargé et exécuté sur CPC 6128 via `CPCSyntaxError`.
+- RASM assemble `pong.asm` en `pong.bin` (**13 202 octets**) avec `ORG #8000`; le binaire occupe `#8000-#B391` et a été chargé et exécuté sur CPC 6128 via `CPCSyntaxError`.
 - Sentinelles non nulles placées aux lignes réelles des glyphes (37–57) : les chiffres **0–9** sont testés à **X=36, 43, 118 et 125**, sur **A et B**, avec **0 divergence**. Pour les positions impaires, les bits voisins `#A0` et `#05` sont vérifiés ; à X=125, l’octet de raquette est vérifié `#FF` sur les 10 lignes de la raquette.
-- Transitions comparées à un rendu propre du score cible sur les **16 Kio de chaque buffer** : **9→10, 10→1, 98→99, masquage et réaffichage**, avec **0 octet différent** sur A et B. Les captures finales des chevauchements balle/raquette (paires et impaires), balle/ligne centrale et score/raquette droite ont aussi été contrôlées.
+- Transitions comparées à un rendu propre du score cible sur les **16 Kio de chaque buffer** : **9→10, 10→1, masquage et réaffichage**, avec **0 octet différent** sur A et B sur la base de référence. La fin du match à 11 remplace l'ancien objectif 98→99. Les captures finales des chevauchements balle/raquette (paires et impaires), balle/ligne centrale et score/raquette droite ont aussi été contrôlées.
 - Comparaison de gameplay avec `fe5ca08`, avec le même état initial (`RacketLY=109`, `RacketRY=140`, scores 0–0, balle `(80,100)` et vélocités initiales identiques). L’API `press_key` ne maintient pas une touche pendant toute la série ; le test injecte donc la matrice CPC : ligne 8 = `#DF` (Q enfoncée, A relâchée) et lignes 3/5 = `#FF` (droite et Espace relâchées), pendant **40 frames**. Les variables de gameplay comparées sont identiques (**0 divergence**).
 
   Trace attendue et observée, frames 0–39 :

@@ -18,10 +18,11 @@ Les banks d'extension ne sont pas utilisées. Les configurations MMR `#C0` et `#
 | `#0000-#3DFF` | Non utilisé par le jeu. La ROM basse peut y être mappée avant l'initialisation du programme. |
 | `#3E00-#3FFF` | Marge de pile réservée. `SP` initial vaut `#3F00` et la pile croît vers les adresses basses. |
 | `#4000-#7FFF` | Buffer physique A et fenêtre logique CPU commune aux deux buffers. |
-| `#8000-#BFFF` | Code, données, glyphes compilés et tables du programme (`ORG #8000`). |
+| `#8000-#B391` | Code, données, fonte 5×7, glyphes compilés, audio et tables du programme (`ORG #8000`). |
+| `#B392-#BFFF` | Zone libre dans la banque 2. |
 | `#C000-#FFFF` | Buffer physique B. Ne contient ni code ni pile. |
 
-Le binaire final fait 11 666 octets, occupe `#8000-#AD91` et est chargé à `#8000`.
+Le binaire final fait 13 202 octets, occupe `#8000-#B391` et est chargé à `#8000`.
 
 ### ROM basse et pile
 

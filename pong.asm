@@ -34,6 +34,30 @@ GLYPH_WIDTH        EQU 6
 GLYPH_HEIGHT       EQU 21
 MAX_LEFT_SCORE     EQU 99
 MAX_RIGHT_SCORE    EQU 99
+WINNING_SCORE      EQU 11
+
+; État de fin de match : 0 = jeu en cours, 1 = match terminé.
+; Winner vaut 1 pour le joueur gauche et 2 pour le joueur droit.
+MATCH_OVER         EQU 1
+WINNER_LEFT        EQU 1
+WINNER_RIGHT       EQU 2
+
+; Fonte de messages 5 × 7. Chaque caractère occupe une cellule de 6 pixels
+; (5 pixels + 1 pixel d'espacement) ; les zones effacées font 48 pixels.
+MESSAGE_L_X        EQU 26
+MESSAGE_R_X        EQU 78
+MESSAGE_Y          EQU 90
+MESSAGE_HEIGHT     EQU 7
+MESSAGE_CLEAR_BYTES EQU 24
+
+; Accord de la majeur sur les trois voies du PSG à 1 MHz.
+; period = 1 000 000 / (16 × fréquence), arrondie à l'entier le plus proche.
+CHORD_PERIOD_A       EQU 142       ; A4 ≈ 440 Hz
+CHORD_PERIOD_CSHARP  EQU 113       ; C#5 ≈ 554 Hz
+CHORD_PERIOD_E       EQU 95        ; E5 ≈ 659 Hz
+CHORD_MIXER          EQU #38       ; tons A/B/C activés, bruits désactivés, port AY A en entrée
+CHORD_VOLUME         EQU 6         ; volume modéré, sans enveloppe matérielle
+CHORD_FRAMES         EQU 6         ; 6 frames à 50 Hz, puis volume 0
 
 ; Sortie gauche : BallX < 8 termine la manche au lieu de rebondir.
 BALL_LEFT_GOAL_X   EQU 8
@@ -73,7 +97,9 @@ STATE_SCORE_L      EQU STATE_OLD_R + 2
 STATE_SCORE_R      EQU STATE_SCORE_L + 1
 STATE_VISIBLE      EQU STATE_SCORE_R + 1
 STATE_SAVE_COUNT   EQU STATE_VISIBLE + 1
-STATE_SIZE         EQU STATE_SAVE_COUNT + 1
+STATE_MSG_L        EQU STATE_SAVE_COUNT + 1
+STATE_MSG_R        EQU STATE_MSG_L + 1
+STATE_SIZE         EQU STATE_MSG_R + 1
 
 START:
     di
@@ -92,11 +118,16 @@ START:
     ; Initialiser explicitement l'attente du service au tennis.
     xor a
     ld (RoundActive), a       ; 0 = manche inactive
+    ld (MatchOver), a         ; 0 = match en cours
+    ld (Winner), a            ; 0 = aucun gagnant
     ld (SpaceWasPressed), a   ; 0 = aucun appui mémorisé
     ld (SpaceWaitRelease), a  ; 0 = nouveau cycle de service accepté
     ld (LeftScore), a         ; score gauche persistant initialisé uniquement ici
     ld (RightScore), a        ; score droit persistant initialisé uniquement ici
     call INIT_TABLES
+    xor a
+    ld (AudioFrames), a
+    call SILENCE_AUDIO        ; silence PSG dès l'initialisation
 
     ; BLANK_PALETTE a déjà posé le fond et la bordure noirs. L'encre blanche
     ; du jeu sera restaurée après la construction des deux buffers.
@@ -149,8 +180,15 @@ MAIN_LOOP:
     ; Afficher le buffer dont le rendu est terminé et sélectionner l'autre
     ; pour l'écriture. IY pointe alors sur son état privé.
     call FLIP_BUFFER
+    call UPDATE_AUDIO         ; une seule décroissance logicielle par frame
 
     ; --- Logique : les positions globales avancent une seule fois ---
+    ; MatchOver fige les raquettes, la balle et toute la physique. Seule
+    ; la gestion du cycle Espace reste active sur l'écran final.
+    ld a, (MatchOver)
+    or a
+    jr nz, .match_over
+
     call MOVE_RACKET_L
     call MOVE_RACKET_R
 
@@ -208,6 +246,13 @@ MAIN_LOOP:
     ld (SpaceWasPressed), a
     jr .draw_ball
 
+.match_over:
+    ; Une relance ne se fait que sur un nouveau cycle appui -> relâchement.
+    ; RESTART_MATCH active immédiatement la manche, mais ne l'intègre pas
+    ; pendant cette frame : l'état initial reste visible une frame.
+    call HANDLE_MATCH_OVER_SPACE
+    jr .draw_ball
+
 .update_position:
     call UPDATE_POSITION
 
@@ -219,6 +264,7 @@ MAIN_LOOP:
     call ERASE_RACKET_L
     call ERASE_RACKET_R
     call SYNC_SCORES
+    call SYNC_MESSAGES
     call RESTORE_RIGHT_UNITS_IF_OVERLAP
     call DRAW_RACKET_L
     call DRAW_RACKET_R
@@ -357,6 +403,9 @@ INIT_BUFFER_STATE:
     ld a, 4
 .store_save_count:
     ld (iy+STATE_SAVE_COUNT), a
+    xor a
+    ld (iy+STATE_MSG_L), a
+    ld (iy+STATE_MSG_R), a
     ret
 
 ; Mémorise les positions réellement dessinées dans le buffer courant. Ces
@@ -716,6 +765,127 @@ READ_KEY_LINE:
     out (c), c
     ret
 
+; Écriture générique AY-3-8912 via le PPI 8255.
+; Entrée : C = registre, A = donnée. Les registres AF/BC/DE sont préservés ;
+; HL, IX et IY ne sont pas utilisés. À la sortie, le port A du PPI est en
+; sortie et le PSG est inactif. Appeler PSG_RESTORE_KEYBOARD avant le clavier.
+PSG_WRITE:
+    push af
+    push bc
+    push de
+    ld d, c                 ; D = registre
+    ld e, a                 ; E = donnée
+
+    ld bc, #F782            ; PPI port A en sortie
+    out (c), c
+    ld c, d
+    ld b, #F4               ; numéro de registre sur le port A
+    out (c), c
+    ld bc, #F6C0            ; sélection du registre PSG
+    out (c), c
+    ld bc, #F600            ; PSG inactif
+    out (c), c
+
+    ld a, e                 ; donnée sur le port A
+    ld b, #F4
+    out (c), a
+    ld bc, #F680            ; écriture dans le registre sélectionné
+    out (c), c
+    ld bc, #F600            ; PSG inactif
+    out (c), c
+
+    pop de
+    pop bc
+    pop af
+    ret
+
+; Force R7=#38 : tons A/B/C activés, bruits désactivés et port AY A en
+; entrée pour le clavier. Restaure ensuite l'état attendu par READ_KEY_LINE :
+; registre 14 sélectionné, port A du PPI en sortie et PSG inactif.
+; AF et BC sont préservés ; HL, IX et IY ne sont pas utilisés.
+PSG_RESTORE_KEYBOARD:
+    push af
+    push bc
+    ld c, 7
+    ld a, CHORD_MIXER
+    call PSG_WRITE
+    ld bc, #F782
+    out (c), c
+    ld bc, #F40E
+    out (c), c
+    ld bc, #F6C0
+    out (c), c
+    ld bc, #F600
+    out (c), c
+    pop bc
+    pop af
+    ret
+
+; Accord de la majeur A4/C#5/E5, simultané sur les voies A/B/C.
+PLAY_CHORD:
+    ld c, 0
+    ld a, CHORD_PERIOD_A
+    call PSG_WRITE
+    ld c, 1
+    xor a
+    call PSG_WRITE
+    ld c, 2
+    ld a, CHORD_PERIOD_CSHARP
+    call PSG_WRITE
+    ld c, 3
+    xor a
+    call PSG_WRITE
+    ld c, 4
+    ld a, CHORD_PERIOD_E
+    call PSG_WRITE
+    ld c, 5
+    xor a
+    call PSG_WRITE
+    ld c, 7
+    ld a, CHORD_MIXER
+    call PSG_WRITE
+    ld c, 8
+    ld a, CHORD_VOLUME
+    call PSG_WRITE
+    ld c, 9
+    ld a, CHORD_VOLUME
+    call PSG_WRITE
+    ld c, 10
+    ld a, CHORD_VOLUME
+    call PSG_WRITE
+    call PSG_RESTORE_KEYBOARD
+    ld a, CHORD_FRAMES
+    ld (AudioFrames), a
+    ret
+
+; Coupe les trois volumes et annule l'enveloppe. Utilisé à l'initialisation,
+; sur les buts/la victoire et lors d'une relance.
+SILENCE_AUDIO:
+    xor a
+    ld (AudioFrames), a
+    ld c, 8
+    call PSG_WRITE
+    ld c, 9
+    call PSG_WRITE
+    ld c, 10
+    call PSG_WRITE
+    jp PSG_RESTORE_KEYBOARD
+
+; Une appel par frame : 6→5→4→3→2→1→0, soit environ 120 ms à 50 Hz.
+UPDATE_AUDIO:
+    ld a, (AudioFrames)
+    or a
+    ret z
+    dec a
+    ld (AudioFrames), a
+    ld c, 8                 ; A contient le nouveau volume pour R8/R9/R10
+    call PSG_WRITE
+    ld c, 9
+    call PSG_WRITE
+    ld c, 10
+    call PSG_WRITE
+    jp PSG_RESTORE_KEYBOARD
+
 DRAW_RACKET_R:
     ld hl, RACKET_R_X
     ld de, (RacketRY)
@@ -999,6 +1169,195 @@ SYNC_SCORES:
 .store_state_visible:
     ld (iy+STATE_VISIBLE), a
 .done:
+    ret
+
+; Réconcilie les deux messages avec l'état global et avec CE buffer.
+; MessageWantL/R : 0 = absent, 1 = YOU WIN, 2 = YOU LOSE.
+SYNC_MESSAGES:
+    xor a
+    ld (MessageWantL), a
+    ld (MessageWantR), a
+    ld hl, MESSAGE_Y
+    ld (MessageY), hl
+
+    ld a, (MatchOver)
+    or a
+    jr z, .compare
+    ld a, (Winner)
+    cp WINNER_LEFT
+    jr z, .left_wins
+    ld a, 2
+    ld (MessageWantL), a
+    ld a, 1
+    ld (MessageWantR), a
+    jr .compare
+.left_wins:
+    ld a, 1
+    ld (MessageWantL), a
+    ld a, 2
+    ld (MessageWantR), a
+
+.compare:
+    ld a, (MessageWantL)
+    cp (iy+STATE_MSG_L)
+    jr z, .compare_right
+    ld hl, MESSAGE_L_X
+    ld de, MESSAGE_Y
+    call CLEAR_MESSAGE_AREA
+    ld a, (MessageWantL)
+    or a
+    jr z, .left_state
+    call DRAW_LEFT_MESSAGE
+.left_state:
+    ld a, (MessageWantL)
+    ld (iy+STATE_MSG_L), a
+
+.compare_right:
+    ld a, (MessageWantR)
+    cp (iy+STATE_MSG_R)
+    jr z, .done
+    ld hl, MESSAGE_R_X
+    ld de, MESSAGE_Y
+    call CLEAR_MESSAGE_AREA
+    ld a, (MessageWantR)
+    or a
+    jr z, .right_state
+    call DRAW_RIGHT_MESSAGE
+.right_state:
+    ld a, (MessageWantR)
+    ld (iy+STATE_MSG_R), a
+.done:
+    ret
+
+DRAW_LEFT_MESSAGE:
+    ld a, (MessageWantL)
+    cp 1
+    jr z, .win
+    ld hl, YOU_LOSE_TEXT
+    jr .ready
+.win:
+    ld hl, YOU_WIN_TEXT
+.ready:
+    ld de, MESSAGE_L_X
+    jp DRAW_TEXT
+
+DRAW_RIGHT_MESSAGE:
+    ld a, (MessageWantR)
+    cp 1
+    jr z, .win
+    ld hl, YOU_LOSE_TEXT
+    jr .ready
+.win:
+    ld hl, YOU_WIN_TEXT
+.ready:
+    ld de, MESSAGE_R_X
+    jp DRAW_TEXT
+
+; Efface une zone de 48 pixels × 7 lignes sans toucher aux octets voisins.
+; Entrée : HL=X pair, DE=Y.
+CLEAR_MESSAGE_AREA:
+    call PREPARE_ROW
+    ld b, MESSAGE_HEIGHT
+.row_loop:
+    push bc
+    push hl
+    ld b, MESSAGE_CLEAR_BYTES
+.clear_loop:
+    ld (hl), 0
+    inc hl
+    djnz .clear_loop
+    pop hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    pop bc
+    djnz .row_loop
+    ret
+
+; Texte null-terminated en HL, X pair en DE ; MessageY contient Y.
+; Fonte 5 × 7, cellule de 6 pixels. IX est préservé, IY ne change pas.
+DRAW_TEXT:
+    push ix
+    ld (MessageTextPtr), hl
+    ld (MessageX), de
+.char_loop:
+    ld hl, (MessageTextPtr)
+    ld a, (hl)
+    or a
+    jr z, .done
+    cp ' '
+    jr z, .advance_char
+    sub 'A'
+
+    ; Index de lettre × 21 octets (7 lignes × 3 octets Mode 0).
+    ld l, a
+    ld h, 0
+    push hl                 ; i
+    add hl, hl              ; 2i
+    add hl, hl              ; 4i
+    push hl                 ; 4i
+    add hl, hl              ; 8i
+    add hl, hl              ; 16i
+    pop bc                  ; 4i
+    add hl, bc              ; 20i
+    pop bc                  ; i
+    add hl, bc              ; 21i
+    ld de, SMALL_FONT
+    add hl, de
+    ld (MessageFontPtr), hl
+
+    ld hl, (MessageX)
+    ld de, (MessageY)
+    call PREPARE_ROW
+    ld a, MESSAGE_HEIGHT
+    ld (MessageRow), a
+.row_loop:
+    ; IX contient l'adresse vidéo courante ; HL charge la fonte.
+    ; L'IX appelant est sauvegardé une fois à l'entrée de DRAW_TEXT.
+    push hl
+    pop ix
+    ld hl, (MessageFontPtr)
+    ld a, (hl)
+    ld (ix+0), a
+    inc hl
+    ld a, (hl)
+    ld (ix+1), a
+    inc hl
+    ld a, (hl)
+    ld (ix+2), a
+    inc hl
+    ld (MessageFontPtr), hl
+    push ix
+    pop hl
+    ; Avance à la ligne CPC suivante via les deltas existants.
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    ld a, (MessageRow)
+    dec a
+    ld (MessageRow), a
+    jr nz, .row_loop
+.advance_char:
+    ld hl, (MessageTextPtr)
+    inc hl
+    ld (MessageTextPtr), hl
+    ld hl, (MessageX)
+    ld bc, 6
+    add hl, bc
+    ld (MessageX), hl
+    jr .char_loop
+.done:
+    pop ix
     ret
 
 ; Efface les deux zones du score droit ligne par ligne. Les masques
@@ -1349,35 +1708,81 @@ UPDATE_POSITION:
     ret
 
 SCORE_LEFT_GOAL:
-    ; Un seul point par sortie droite, avec saturation à 99.
+    ; Un seul point par sortie droite ; la sécurité 99 reste, mais 11 termine le match.
     ld a, (LeftScore)
     cp MAX_LEFT_SCORE
     jr nc, .left_score_saturated
     inc a
     ld (LeftScore), a
-.left_score_saturated:
+    cp WINNING_SCORE
+    jr nz, .left_not_winner
+    ld a, WINNER_LEFT
+    call ENTER_MATCH_OVER
+    ret
+.left_not_winner:
     ; Le prochain service part vers la gauche.
+    ld hl, #FFFF
+    ld (VelX), hl
+    ld (PrevVelX), hl
+    jp POST_GOAL_RESET
+.left_score_saturated:
     ld hl, #FFFF
     ld (VelX), hl
     ld (PrevVelX), hl
     jp POST_GOAL_RESET
 
 SCORE_RIGHT_GOAL:
-    ; Un seul point par sortie gauche, avec saturation à 99.
+    ; Un seul point par sortie gauche ; la sécurité 99 reste, mais 11 termine le match.
     ld a, (RightScore)
     cp MAX_RIGHT_SCORE
     jr nc, .right_score_saturated
     inc a
     ld (RightScore), a
-.right_score_saturated:
+    cp WINNING_SCORE
+    jr nz, .right_not_winner
+    ld a, WINNER_RIGHT
+    call ENTER_MATCH_OVER
+    ret
+.right_not_winner:
     ; Le prochain service part vers la droite.
     ld hl, 1
     ld (VelX), hl
     ld (PrevVelX), hl
     jp POST_GOAL_RESET
+.right_score_saturated:
+    ld hl, 1
+    ld (VelX), hl
+    ld (PrevVelX), hl
+    jp POST_GOAL_RESET
+
+ENTER_MATCH_OVER:
+    ; A = Winner. Le score vient d'être incrémenté à 11 ; on ne fait pas
+    ; POST_GOAL_RESET afin de figer la balle et les raquettes à leur place.
+    ld (Winner), a
+    call SILENCE_AUDIO        ; aucun résidu sonore sur la victoire
+    ld a, MATCH_OVER
+    ld (MatchOver), a
+    xor a
+    ld (RoundActive), a       ; scores visibles sur l'écran final
+    ld (SpaceWasPressed), a
+
+    ; Si Espace est maintenue au moment de la victoire, son relâchement
+    ; sera absorbé et un nouveau cycle complet sera exigé.
+    ld d, SPACE_LINE
+    call READ_KEY_LINE
+    and SPACE_MASK
+    jr z, .space_held_at_win
+    xor a
+    ld (SpaceWaitRelease), a
+    ret
+.space_held_at_win:
+    ld a, 1
+    ld (SpaceWaitRelease), a
+    ret
 
 POST_GOAL_RESET:
     ; La manche suivante attend un nouveau service.
+    call SILENCE_AUDIO        ; pas de résidu sonore sur un but
     xor a
     ld (RoundActive), a
     ld (SpaceWasPressed), a
@@ -1409,6 +1814,76 @@ POST_GOAL_RESET:
     ; Ne pas dessiner ici : la logique vient de changer RoundActive et les
     ; scores. SYNC_SCORES réconciliera le buffer caché avant son prochain
     ; affichage, puis la balle réinitialisée sera dessinée une seule fois.
+    ret
+
+HANDLE_MATCH_OVER_SPACE:
+    ; Sur l'écran final, un front appui -> relâchement réinitialise et
+    ; lance directement la manche. Un Espace maintenu à la victoire doit
+    ; d'abord être relâché sans déclencher de relance.
+    ld d, SPACE_LINE
+    call READ_KEY_LINE
+    and SPACE_MASK
+    ld e, a                 ; 0 = enfoncée, #80 = relâchée
+
+    ld a, (SpaceWaitRelease)
+    or a
+    jr z, .space_normal
+    ld a, e
+    or a
+    jr z, .space_still_held
+    xor a
+    ld (SpaceWaitRelease), a
+    ld (SpaceWasPressed), a
+    ret
+.space_still_held:
+    xor a
+    ld (SpaceWasPressed), a
+    ret
+
+.space_normal:
+    ld a, e
+    or a
+    jr z, .space_pressed
+    ld a, (SpaceWasPressed)
+    or a
+    ret z                   ; relâchement sans nouvel appui
+    call RESTART_MATCH
+    ret
+.space_pressed:
+    ld a, 1
+    ld (SpaceWasPressed), a
+    ret
+
+RESTART_MATCH:
+    ; État initial complet, puis manche active sans second appui. Le rendu
+    ; réconciliera les messages et les scores dans les deux buffers.
+    xor a
+    ld (MatchOver), a
+    ld (Winner), a
+    ld (SpaceWasPressed), a
+    ld (SpaceWaitRelease), a
+    ld (LeftScore), a
+    ld (RightScore), a
+
+    ld hl, 80
+    ld (BallX), hl
+    ld (PrevBallX), hl
+    ld (OldX), hl
+    ld hl, 100
+    ld (BallY), hl
+    ld (OldY), hl
+    ld hl, 1
+    ld (VelX), hl
+    ld (PrevVelX), hl
+    ld (VelY), hl
+    ld hl, RACKET_L_Y
+    ld (RacketLY), hl
+    ld hl, RACKET_R_Y
+    ld (RacketRY), hl
+
+    call SILENCE_AUDIO        ; efface aussi une enveloppe en cours
+    ld a, 1
+    ld (RoundActive), a
     ret
 
 CHECK_LEFT_COLLISION:
@@ -1467,6 +1942,7 @@ CHECK_LEFT_COLLISION:
     ld (VelX), hl
     ld hl, RACKET_L_FRONT_X
     ld (BallX), hl
+    call PLAY_CHORD           ; impact gauche confirmé uniquement
     ret
 
 .no_hit:
@@ -1530,6 +2006,7 @@ CHECK_RIGHT_COLLISION:
     ld (VelX), hl
     ld hl, RACKET_R_IMPACT_X
     ld (BallX), hl
+    call PLAY_CHORD           ; impact droit confirmé uniquement
     ret
 
 .no_hit:
@@ -1746,10 +2223,24 @@ INIT_TABLES:
 ; Manche inactive au départ. SpaceWasPressed mémorise l'appui jusqu'au
 ; relâchement qui lance la manche ; il n'est plus lu une fois RoundActive=1.
 RoundActive: db 0
+MatchOver: db 0
+Winner: db 0
 SpaceWasPressed: db 0
 SpaceWaitRelease: db 0
 LeftScore: defs 1              ; initialisé à 0 dans START uniquement
 RightScore: defs 1             ; initialisé à 0 dans START uniquement
+
+; État temporaire du renderer de messages (jamais un état de buffer).
+MessageWantL: defs 1
+MessageWantR: defs 1
+MessageY: dw MESSAGE_Y
+MessageTextPtr: dw 0
+MessageFontPtr: dw 0
+MessageX: dw 0
+MessageRow: defs 1
+
+; État audio global, indépendant des deux BufferState.
+AudioFrames: defs 1          ; 0 = silencieux, sinon volume/enveloppe courant
 
 BallX:  dw 80
 BallY:  dw 100
@@ -1767,19 +2258,20 @@ RacketTestMax: dw 0
 
 ; Deux états de rendu indépendants. Chaque structure commence par les
 ; 24 octets (adresse logique + fond) de la balle 2 × 4, puis les anciennes
-; positions des raquettes et les valeurs/visibilité des scores.
+; positions des raquettes, les scores, leur visibilité et les deux messages.
+; Chaque structure fait 34 octets.
 BufferStateA:
     defs BALL_WIDTH * BALL_HEIGHT * 3
     dw RACKET_L_Y
     dw RACKET_R_Y
     db 0, 0, 1              ; LeftScore, RightScore, scores visibles
-    db 4                    ; quatre octets sauvegardés si BallX est pair
+    db 4, 0, 0              ; sauvegarde, message gauche, message droit
 BufferStateB:
     defs BALL_WIDTH * BALL_HEIGHT * 3
     dw RACKET_L_Y
     dw RACKET_R_Y
     db 0, 0, 1
-    db 4
+    db 4, 0, 0
 
 ; 0 = écriture A/#C0, 1 = écriture B/#C3. CurrentState est aussi chargé
 ; dans IY par SELECT_WRITE_A/B ; il est utile pour l'inspection et le debug.
@@ -1790,6 +2282,223 @@ GlyphIndex: defs 1              ; chiffre 0–9 sélectionné par SELECT_GLYPH
 GlyphKind: defs 1               ; 0=pair, 1=impair gauche, 2=unités droites
 GlyphParity: defs 1             ; X modulo 2 pour les masques Mode 0
 GlyphByteOffset: defs 1         ; X / 2, offset d'octet dans la ligne
+
+YOU_WIN_TEXT:
+    db "YOU WIN", 0
+YOU_LOSE_TEXT:
+    db "YOU LOSE", 0
+
+; Fonte générique 5 × 7, A–Z. Chaque lettre occupe 21 octets :
+; 7 lignes × 3 octets Mode 0. Le sixième pixel de chaque cellule reste noir.
+SMALL_FONT:
+    ; A
+    db #55, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    ; B
+    db #FF, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #00
+    ; C
+    db #55, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #AA
+    db #55, #FF, #00
+    ; D
+    db #FF, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #00
+    ; E
+    db #FF, #FF, #AA
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #FF, #FF, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #FF, #FF, #AA
+    ; F
+    db #FF, #FF, #AA
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #FF, #FF, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    ; G
+    db #55, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #00
+    db #AA, #FF, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #55, #FF, #00
+    ; H
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    ; I
+    db #FF, #FF, #AA
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #FF, #FF, #AA
+    ; J
+    db #00, #FF, #AA
+    db #00, #55, #00
+    db #00, #55, #00
+    db #00, #55, #00
+    db #00, #55, #00
+    db #AA, #55, #00
+    db #55, #AA, #00
+    ; K
+    db #AA, #00, #AA
+    db #AA, #55, #00
+    db #AA, #AA, #00
+    db #FF, #00, #00
+    db #AA, #AA, #00
+    db #AA, #55, #00
+    db #AA, #00, #AA
+    ; L
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #FF, #FF, #AA
+    ; M
+    db #AA, #00, #AA
+    db #FF, #55, #AA
+    db #AA, #AA, #AA
+    db #AA, #AA, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    ; N
+    db #AA, #00, #AA
+    db #FF, #00, #AA
+    db #AA, #AA, #AA
+    db #AA, #55, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    ; O
+    db #55, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #55, #FF, #00
+    ; P
+    db #FF, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #AA, #00, #00
+    ; Q
+    db #55, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #AA, #AA
+    db #AA, #55, #00
+    db #55, #AA, #AA
+    ; R
+    db #FF, #FF, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #FF, #FF, #00
+    db #AA, #AA, #00
+    db #AA, #55, #00
+    db #AA, #00, #AA
+    ; S
+    db #55, #FF, #AA
+    db #AA, #00, #00
+    db #AA, #00, #00
+    db #55, #FF, #00
+    db #00, #00, #AA
+    db #00, #00, #AA
+    db #FF, #FF, #00
+    ; T
+    db #FF, #FF, #AA
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    ; U
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #55, #FF, #00
+    ; V
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #55, #55, #00
+    db #00, #AA, #00
+    ; W
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #AA, #AA, #AA
+    db #AA, #AA, #AA
+    db #AA, #AA, #AA
+    db #55, #55, #00
+    ; X
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #55, #55, #00
+    db #00, #AA, #00
+    db #55, #55, #00
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    ; Y
+    db #AA, #00, #AA
+    db #AA, #00, #AA
+    db #55, #55, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    db #00, #AA, #00
+    ; Z
+    db #FF, #FF, #AA
+    db #00, #00, #AA
+    db #00, #55, #00
+    db #00, #AA, #00
+    db #55, #00, #00
+    db #AA, #00, #00
+    db #FF, #FF, #AA
 
 ; Glyphes bloc de 6 × 21 pixels, bits alignés à gauche.
 ; Chaque bande de 3 lignes est répétée trois fois. Les offsets sont en octets.
