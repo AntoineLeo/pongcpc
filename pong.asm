@@ -1,7 +1,7 @@
 ; Pong CPC MVP - Mode 0 (160x200)
 ; Assembleur: RASM
 
-    ORG #8000
+    ORG #8000,#4000
 
 ; --------------------------------------------------
 ; Constantes de rendu visuel (coordonnées en pixels CPC)
@@ -9248,3 +9248,32 @@ TABLE_Y_H:  defs 200
 
 TABLE_PIXEL_MASK:
     db #AA, #55
+
+; Fin du programme principal logique (#8000-#B391), stocké physiquement à #4000.
+MAIN_END:
+
+; Loader inclus dans le fichier unique, à #7400-#7415.
+; Il copie le programme de #4000 vers #8000 puis saute à START.
+    ORG #7400
+LOADER_START:
+    di
+    ld hl,#4000
+    ld de,#8000
+    ld bc,MAIN_END-START
+.copy:
+    ld a,(hl)
+    ld (de),a
+    inc hl
+    inc de
+    dec bc
+    ld a,b
+    or c
+    jr nz,.copy
+    jp #8000
+LOADER_END:
+
+; Export brut principal lu à son adresse physique #4000.
+; Le DSK unique contient le programme à #4000 et le loader à #7400.
+    RUN LOADER_START
+    SAVE 'pong.bin',#4000,MAIN_END-START
+    SAVE 'PONG.BIN',#4000,LOADER_END-#4000,DSK,'pong.dsk'

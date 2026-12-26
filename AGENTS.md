@@ -3,7 +3,10 @@
 ## Build and verify
 
 - From the repository root on Windows, call MCP `rasm`.
-- The assembly files generate `pong.bin`
+- The assembly files generate `pong.bin` (raw main binary) and `pong.dsk` containing only `PONG.BIN`.
+- `ORG #8000,#4000` keeps logical game addresses at `#8000-#B391` while storing the block physically at `#4000-#7391`; the loader is included at `#7400-#7415`.
+- The only user command is `RUN"PONG.BIN`: the file loads at `#4000`, and its `#7400` entry copies the program to `#8000-#B391` before jumping to `START=#8000`.
+- Before rebuilding through MCP, remove the old `pong.dsk`; alternatively, use `C:\tools\rasm.exe pong.asm -eo` to overwrite the file in an existing DSK.
 -  Verify the generated file by loading and running it with the MCP `CPCSyntaxError` emulator after a successful build;
 
 

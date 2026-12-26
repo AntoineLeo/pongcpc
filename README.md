@@ -9,7 +9,15 @@ Un programme pong similaire en tout point à la version originale du jeu sorti d
 - Le MCP de l'émulateur `CPCSyntaxError` doit être disponible.
 
 ## Build
-Utilisez le MCP `rasm` avec `assemble_file` pour assembler `pong.asm` et produire `pong.bin`.
+Utilisez le MCP `rasm` avec `assemble_file` pour assembler `pong.asm` et produire `pong.bin` (binaire brut principal de 13 202 octets) et `pong.dsk` (image CPC contenant uniquement `PONG.BIN`).
+
+Le `ORG #8000,#4000` conserve les adresses logiques du jeu à `#8000-#B391` tout en stockant son bloc physique à `#4000-#7391`. Le loader est inclus dans le même fichier à `#7400-#7415`.
+
+Pour tester, tapez une seule commande : `RUN"PONG.BIN`. Le fichier est chargé à `#4000` ; son point d’entrée `#7400` copie le programme vers `#8000-#B391` puis saute à `START=#8000`, sans `MEMORY` ni second fichier.
+
+Le `SAVE` brut explicite de `pong.bin` lit le bloc à son adresse physique `#4000` : avec `SAVE ... DSK`, RASM ne produit pas la sortie binaire automatique attendue par le workflow MCP.
+
+Avant une reconstruction via MCP, supprimez l'ancien `pong.dsk` : RASM ne met pas à jour un fichier déjà présent dans un DSK existant sans option `-eo`. En ligne de commande, vous pouvez aussi utiliser `C:\tools\rasm.exe pong.asm -eo` pour écraser le fichier dans le DSK.
 
 ## Emulation
 Utiliser le MCP `CPCSyntaxError` pour tester la bonne exécution du code
