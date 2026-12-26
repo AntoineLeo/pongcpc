@@ -1,7 +1,7 @@
 ; Pong CPC MVP - Mode 0 (160x200)
 ; Assembleur: RASM
 
-    ORG #4000
+    ORG #8000
 
 ; --------------------------------------------------
 ; Constantes de rendu visuel (coordonnées en pixels CPC)
@@ -64,8 +64,31 @@ RACKET_R_IMPACT_X     EQU RACKET_R_X - BALL_WIDTH             ; 124
 BALL_RIGHT_LIMIT   EQU 152 - (BALL_WIDTH - 1)
 BALL_BOTTOM_LIMIT  EQU 174 - (BALL_HEIGHT - 1)
 
+; État privé d'un buffer. IY pointe sur le début de cette structure ;
+; le tampon de sauvegarde de la balle est donc directement accessible en IX.
+STATE_SAVE         EQU 0
+STATE_OLD_L        EQU BALL_WIDTH * BALL_HEIGHT * 3
+STATE_OLD_R        EQU STATE_OLD_L + 2
+STATE_SCORE_L      EQU STATE_OLD_R + 2
+STATE_SCORE_R      EQU STATE_SCORE_L + 1
+STATE_VISIBLE      EQU STATE_SCORE_R + 1
+STATE_SAVE_COUNT   EQU STATE_VISIBLE + 1
+STATE_SIZE         EQU STATE_SAVE_COUNT + 1
+
 START:
     di
+    ; RMR=#8C : Mode 0, ROM haute et ROM basse désactivées. Cette commande
+    ; doit précéder le premier CALL, car la pile #3F00 doit être en RAM.
+    ld bc, #7F8C
+    out (c), c
+    ld sp, #3F00
+
+    ; Blanchit la bordure et les 16 encres avant toute construction vidéo.
+    ; Cela réduit l'artefact de démarrage, mais la prise en compte palette
+    ; peut survenir au prochain latch vidéo : une ancienne frame peut encore
+    ; être visible au premier CLS sur matériel réel.
+    call BLANK_PALETTE
+
     ; Initialiser explicitement l'attente du service au tennis.
     xor a
     ld (RoundActive), a       ; 0 = manche inactive
@@ -73,38 +96,47 @@ START:
     ld (SpaceWaitRelease), a  ; 0 = nouveau cycle de service accepté
     ld (LeftScore), a         ; score gauche persistant initialisé uniquement ici
     ld (RightScore), a        ; score droit persistant initialisé uniquement ici
-    ld sp, #C000        
     call INIT_TABLES
 
-    ; Initialiser le Mode 0
-    ld bc, #7F8C        ; Gate Array Port + Mode 0 command
-    out (c), c
+    ; BLANK_PALETTE a déjà posé le fond et la bordure noirs. L'encre blanche
+    ; du jeu sera restaurée après la construction des deux buffers.
 
-    ; Initialiser les couleurs
-    ld bc, #7F10        
-    out (c), c
-    ld bc, #7F54        ; Noir
-    out (c), c
-    
-    ; Pen 0 (Fond) -> Noir
-    ld bc, #7F00        
-    out (c), c
-    ld bc, #7F54        ; Noir
-    out (c), c
-
-    ; Pen 15 (Encre) -> Blanc Brillant
-    ld bc, #7F0F        
-    out (c), c
-    ld bc, #7F4B        ; Blanc
-    out (c), c
-
-    ; --- Initialisation Jeu ---
-    call CLS            ; Effacer la VRAM (Important !)
+    ; --- Initialisation des DEUX buffers ---
+    ; Buffer A : physiquement #4000, reste caché pendant sa construction.
+    call SELECT_WRITE_A
+    call INIT_BUFFER_STATE
+    call CLS            ; Effacer la fenêtre vidéo logique #4000
     call DRAW_CENTER_LINE
     call DRAW_RACKET_L
-    call DRAW_RACKET_R
     call DRAW_SCORES
-    call DRAW_BALL      ; Dessine la balle initiale
+    call DRAW_RACKET_R
+    call DRAW_BALL
+
+    ; Buffer B : physiquement #C000, écrit via #4000 avec le mapping #C3.
+    ; A reste caché ; la palette blanchie réduit l'artefact de démarrage de B,
+    ; sans garantir l'absence d'une ancienne frame au premier latch vidéo.
+    call SELECT_WRITE_B
+    call INIT_BUFFER_STATE
+    call CLS
+    call DRAW_CENTER_LINE
+    call DRAW_RACKET_L
+    call DRAW_SCORES
+    call DRAW_RACKET_R
+    call DRAW_BALL
+
+    ; A et B sont maintenant complets : A peut devenir visible avant de
+    ; restaurer l'encre blanche du jeu.
+    call SELECT_VISIBLE_A
+
+    ; Restaurer l'encre blanche du jeu après le blanchiment initial.
+    ld bc, #7F0F
+    out (c), c
+    ld bc, #7F4B
+    out (c), c
+
+    ; État de départ : A visible, B prêt à être écrit. Le premier flip
+    ; affichera B, dont l'image complète vient d'être inicialisée.
+    call SELECT_WRITE_B
 
 MAIN_LOOP:
     ; --- VBL ---
@@ -114,36 +146,13 @@ MAIN_LOOP:
     rra
     jr nc, .wait_vbl
 
-    ; --- Logique ---
-    call ERASE_BALL
+    ; Afficher le buffer dont le rendu est terminé et sélectionner l'autre
+    ; pour l'écriture. IY pointe alors sur son état privé.
+    call FLIP_BUFFER
 
-    ; Mémoriser l'ancienne position avant le mouvement. Seule une raquette
-    ; dont la position change est effacée puis redessinée ; les butées et
-    ; les touches simultanées ne provoquent donc aucun rendu superflu.
-    ld hl, (RacketLY)
-    ld (OldRacketLY), hl
+    ; --- Logique : les positions globales avancent une seule fois ---
     call MOVE_RACKET_L
-    ld hl, (OldRacketLY)
-    ld de, (RacketLY)
-    or a
-    sbc hl, de
-    jr z, .left_racket_unchanged
-    call ERASE_RACKET_L
-    call DRAW_RACKET_L
-.left_racket_unchanged:
-
-    ld hl, (RacketRY)
-    ld (OldRacketRY), hl
     call MOVE_RACKET_R
-    ld hl, (OldRacketRY)
-    ld de, (RacketRY)
-    or a
-    sbc hl, de
-    jr z, .right_racket_unchanged
-    call ERASE_RACKET_R
-    call RESTORE_RIGHT_UNITS_IF_OVERLAP
-    call DRAW_RACKET_R
-.right_racket_unchanged:
 
     ; Une fois la manche lancée, la physique ne dépend plus d'Espace.
     ld a, (RoundActive)
@@ -185,12 +194,12 @@ MAIN_LOOP:
     or a
     jr z, .draw_ball       ; relâchement initial : ne rien lancer
 
-    ; Front enfoncée -> relâchée : lancer dès cette frame.
+    ; Front enfoncée -> relâchée : lancer dès cette frame. La visibilité
+    ; des scores est déduite de RoundActive lors du rendu du buffer caché.
     ld a, 1
     ld (RoundActive), a
     xor a
     ld (SpaceWasPressed), a
-    call HIDE_SCORES
     jr .update_position
 
 .space_pressed:
@@ -201,8 +210,20 @@ MAIN_LOOP:
 
 .update_position:
     call UPDATE_POSITION
+
 .draw_ball:
+    ; Le buffer caché contient une image ancienne. Restaurer d'abord la
+    ; balle et les raquettes avec les états propres à CE buffer, puis
+    ; réconcilier les scores avec l'état global avant de redessiner.
+    call ERASE_BALL
+    call ERASE_RACKET_L
+    call ERASE_RACKET_R
+    call SYNC_SCORES
+    call RESTORE_RIGHT_UNITS_IF_OVERLAP
+    call DRAW_RACKET_L
+    call DRAW_RACKET_R
     call DRAW_BALL
+    call SAVE_CURRENT_RACKET_POSITIONS
 
     jp MAIN_LOOP
 
@@ -212,11 +233,141 @@ MAIN_LOOP:
 ; -------------------------------------------
 
 CLS:
-    ld hl, #C000
-    ld de, #C001
+    ld hl, #4000
+    ld de, #4001
     ld bc, #3FFF    ; Taille VRAM - 1 (16KB)
     ld (hl), 0
     ldir
+    ret
+
+; -------------------------------------------
+; Sélection matérielle des buffers
+; -------------------------------------------
+; Le CPU utilise toujours la fenêtre logique #4000-#7FFF. #C0 la relie
+; à la banque physique #4000 ; #C3 la relie à la banque physique #C000.
+SELECT_WRITE_A:
+    ld bc, #7FC0
+    out (c), c
+    xor a
+    ld (WriteBuffer), a
+    ld hl, BufferStateA
+    ld (CurrentState), hl
+    push hl
+    pop iy                 ; IY = état du buffer en cours d'écriture
+    ret
+
+SELECT_WRITE_B:
+    ld bc, #7FC3
+    out (c), c
+    ld a, 1
+    ld (WriteBuffer), a
+    ld hl, BufferStateB
+    ld (CurrentState), hl
+    push hl
+    pop iy
+    ret
+
+; Le CRTC lit la RAM principale linéairement, indépendamment du MMR.
+; R12/R13 = #10/#00 pour #4000 et #30/#00 pour #C000.
+SELECT_VISIBLE_A:
+    ld bc, #BC0C
+    out (c), c
+    ld bc, #BD10
+    out (c), c
+    ld bc, #BC0D
+    out (c), c
+    ld bc, #BD00
+    out (c), c
+    ret
+
+SELECT_VISIBLE_B:
+    ld bc, #BC0C
+    out (c), c
+    ld bc, #BD30
+    out (c), c
+    ld bc, #BC0D
+    out (c), c
+    ld bc, #BD00
+    out (c), c
+    ret
+
+; Blanchit la bordure et les 16 encres sans toucher au Mode 0 ni au MMR.
+; Utilisé uniquement pendant l'initialisation ; D sert d'index d'encre.
+BLANK_PALETTE:
+    ld bc, #7F10
+    out (c), c
+    ld bc, #7F54
+    out (c), c
+    ld d, 0
+.ink_loop:
+    ld c, d
+    ld b, #7F
+    out (c), c             ; sélectionne l'encre D
+    ld bc, #7F54
+    out (c), c             ; écrit le noir dans cette encre
+    inc d
+    ld a, d
+    cp 16
+    jr nz, .ink_loop
+    ret
+
+; À la VBL, l'ancien buffer de travail devient visible et l'ancien buffer
+; visible devient le buffer caché. Les branches rendent le commutation
+; explicite ; aucune valeur n'est inversée par XOR.
+FLIP_BUFFER:
+    ld a, (WriteBuffer)
+    or a
+    jr nz, .write_was_b
+    call SELECT_VISIBLE_A
+    call SELECT_WRITE_B
+    ret
+.write_was_b:
+    call SELECT_VISIBLE_B
+    call SELECT_WRITE_A
+    ret
+
+; Initialise les anciennes positions et l'état des scores du buffer désigné
+; par IY. Les octets de sauvegarde de la balle sont remplis par DRAW_BALL.
+INIT_BUFFER_STATE:
+    ld hl, (RacketLY)
+    ld (iy+STATE_OLD_L), l
+    ld (iy+STATE_OLD_L+1), h
+    ld hl, (RacketRY)
+    ld (iy+STATE_OLD_R), l
+    ld (iy+STATE_OLD_R+1), h
+    ld a, (LeftScore)
+    ld (iy+STATE_SCORE_L), a
+    ld a, (RightScore)
+    ld (iy+STATE_SCORE_R), a
+    ld a, (RoundActive)
+    or a
+    jr z, .scores_visible
+    xor a
+    jr .store_visible
+.scores_visible:
+    ld a, 1
+.store_visible:
+    ld (iy+STATE_VISIBLE), a
+    ld a, (BallX)
+    and 1
+    jr z, .even_save_count
+    ld a, 8
+    jr .store_save_count
+.even_save_count:
+    ld a, 4
+.store_save_count:
+    ld (iy+STATE_SAVE_COUNT), a
+    ret
+
+; Mémorise les positions réellement dessinées dans le buffer courant. Ces
+; valeurs seront utilisées au prochain passage de CE buffer en écriture.
+SAVE_CURRENT_RACKET_POSITIONS:
+    ld hl, (RacketLY)
+    ld (iy+STATE_OLD_L), l
+    ld (iy+STATE_OLD_L+1), h
+    ld hl, (RacketRY)
+    ld (iy+STATE_OLD_R), l
+    ld (iy+STATE_OLD_R+1), h
     ret
 
 DRAW_BOUNDARIES:
@@ -375,36 +526,39 @@ SAVE_RECT:
     ret
 
 DRAW_RACKET_L:
-    ; X=24/25 occupent un octet Mode 0 complet : #AA OR #55 = #FF.
-    ; Une adresse et une écriture pleine octet par ligne suffisent.
+    ld hl, RACKET_L_X
     ld de, (RacketLY)
+    call PREPARE_ROW
     ld b, RACKET_HEIGHT
 .row_loop:
-    push bc
-    push de
-    ld hl, RACKET_L_X
-    call CALC_PIXEL_ADDRESS
     ld (hl), #FF
-    pop de
-    pop bc
-    inc e
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
     djnz .row_loop
     ret
 
 ERASE_RACKET_L:
-    ; Effacer à l'ancienne position, avant le dessin à la nouvelle position.
-    ; X=24 et X=25 occupent le même octet Mode 0.
-    ld de, (OldRacketLY)
+    ld e, (iy+STATE_OLD_L)
+    ld d, (iy+STATE_OLD_L+1)
+    ld hl, RACKET_L_X
+    call PREPARE_ROW
     ld b, RACKET_HEIGHT
 .row_loop:
-    push bc
-    push de
-    ld hl, RACKET_L_X
-    call CALC_PIXEL_ADDRESS
     ld (hl), 0
-    pop de
-    pop bc
-    inc e
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
     djnz .row_loop
     ret
 
@@ -563,56 +717,60 @@ READ_KEY_LINE:
     ret
 
 DRAW_RACKET_R:
-    ; X=126/127 occupent un octet Mode 0 complet : #AA OR #55 = #FF.
-    ; Une adresse et une écriture pleine octet par ligne suffisent.
+    ld hl, RACKET_R_X
     ld de, (RacketRY)
+    call PREPARE_ROW
     ld b, RACKET_HEIGHT
 .row_loop:
-    push bc
-    push de
-    ld hl, RACKET_R_X
-    call CALC_PIXEL_ADDRESS
     ld (hl), #FF
-    pop de
-    pop bc
-    inc e
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
     djnz .row_loop
     ret
 
 ERASE_RACKET_R:
-    ; Effacer à l'ancienne position. X=126 et X=127 partagent un octet
-    ; Mode 0 avec les unités du score ; celles-ci sont restaurées ci-dessous
-    ; si l’ancienne position de la raquette chevauchait leur zone.
-    ld de, (OldRacketRY)
+    ld e, (iy+STATE_OLD_R)
+    ld d, (iy+STATE_OLD_R+1)
+    ld hl, RACKET_R_X
+    call PREPARE_ROW
     ld b, RACKET_HEIGHT
 .row_loop:
-    push bc
-    push de
-    ld hl, RACKET_R_X
-    call CALC_PIXEL_ADDRESS
     ld (hl), 0
-    pop de
-    pop bc
-    inc e
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
     djnz .row_loop
     ret
 
 RESTORE_RIGHT_UNITS_IF_OVERLAP:
-    ; Pendant une manche, les scores sont masqués : ne jamais les restaurer.
-    ld a, (RoundActive)
+    ; La visibilité est celle du buffer en cours de rendu, réconciliée par
+    ; SYNC_SCORES. Ne jamais restaurer un score masqué pendant une manche.
+    ld a, (iy+STATE_VISIBLE)
     or a
-    ret nz
+    ret z
 
-    ; Utiliser l’ancienne position sauvegardée avant MOVE_RACKET_R. Les
-    ; rectangles sont inclusifs : le score occupe Y=37..57 et la raquette
-    ; 10 pixels.
-    ld hl, (OldRacketRY)
+    ; Utiliser l'ancienne position DE CET buffer. Les rectangles sont
+    ; inclusifs : le score occupe Y=37..57 et la raquette 10 pixels.
+    ld l, (iy+STATE_OLD_R)
+    ld h, (iy+STATE_OLD_R+1)
     ld de, SCORE_Y + GLYPH_HEIGHT       ; 58 : première ligne sous le score
     or a
     sbc hl, de
     jr nc, .no_restore      ; ancienne position sous le score
 
-    ld hl, (OldRacketRY)
+    ld l, (iy+STATE_OLD_R)
+    ld h, (iy+STATE_OLD_R+1)
     ld bc, RACKET_HEIGHT - 1
     add hl, bc
     ld de, SCORE_Y
@@ -679,96 +837,210 @@ DRAW_LEFT_SCORE:
 ; Efface la zone gauche complète (X=36..48) sans toucher aux pixels voisins
 ; X=35 et X=49 qui partagent les octets Mode 0. Aucun sprite ne chevauche cette zone.
 CLEAR_LEFT_SCORE:
-    ld e, SCORE_Y
+    push ix
+    ld hl, SCORE_L_TENS_X
+    ld de, SCORE_Y
+    call PREPARE_ROW
     ld b, GLYPH_HEIGHT
 .row_loop:
-    push bc
-    push de
+    push hl                 ; conserve le début de la ligne courante
+    ld (hl), 0             ; X=36/37
+    inc hl
+    ld (hl), 0             ; X=38/39
+    inc hl
+    ld (hl), 0             ; X=40/41
+    inc hl
+    ld (hl), 0             ; X=42/43
+    inc hl
+    ld (hl), 0             ; X=44/45
+    inc hl
+    ld (hl), 0             ; X=46/47
+    inc hl
+    ld a, (hl)
+    and #55                ; efface X=48, conserve X=49
+    ld (hl), a
+
+    pop hl                  ; restaure le début de la ligne
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    djnz .row_loop
+    pop ix
+    ret
+
+; Efface uniquement les dizaines gauche/droite (3 octets par ligne).
+CLEAR_LEFT_TENS:
     ld hl, SCORE_L_TENS_X
-    call CALC_PIXEL_ADDRESS  ; HL = octet de X=36 (X=36/37)
-    ld a, (hl)
-    and #00                  ; X=36/37
-    ld (hl), a
+    ld de, SCORE_Y
+    call PREPARE_ROW
+    ld b, GLYPH_HEIGHT
+.row_loop:
+    push hl
+    ld (hl), 0
     inc hl
-    ld a, (hl)
-    and #00                  ; X=38/39
-    ld (hl), a
+    ld (hl), 0
     inc hl
-    ld a, (hl)
-    and #00                  ; X=40/41
-    ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #00                  ; X=42/43
-    ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #00                  ; X=44/45
-    ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #00                  ; X=46/47
-    ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #55                  ; efface X=48, conserve X=49
-    ld (hl), a
-    pop de
-    pop bc
-    inc e
+    ld (hl), 0
+    pop hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
     djnz .row_loop
     ret
 
-; Masque les deux scores au lancement. La raquette droite partage des octets
-; avec les unités du score droit : la redessiner après l'effacement.
-HIDE_SCORES:
+CLEAR_RIGHT_TENS:
+    ld hl, SCORE_R_TENS_X
+    ld de, SCORE_Y
+    call PREPARE_ROW
+    ld b, GLYPH_HEIGHT
+.row_loop:
+    push hl
+    ld (hl), 0
+    inc hl
+    ld (hl), 0
+    inc hl
+    ld (hl), 0
+    pop hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    djnz .row_loop
+    ret
+
+; Réconcilie les scores DU buffer caché avec l'état global. Chaque buffer
+; mémorise ses propres valeurs et sa visibilité : un buffer vieux de deux
+; frames ne peut donc pas conserver un ancien score ou une ancienne masque.
+SYNC_SCORES:
+    ld a, (LeftScore)
+    cp (iy+STATE_SCORE_L)
+    jr nz, .redraw
+    ld a, (RightScore)
+    cp (iy+STATE_SCORE_R)
+    jr nz, .redraw
+
+    ; RoundActive=0 signifie scores visibles ; RoundActive=1 les masque.
+    ld a, (RoundActive)
+    or a
+    jr z, .global_scores_visible
+    xor a
+    jr .compare_visibility
+.global_scores_visible:
+    ld a, 1
+.compare_visibility:
+    ld b, a
+    ld a, (iy+STATE_VISIBLE)
+    cp b
+    jr z, .done
+
+.redraw:
+    ld a, (RoundActive)
+    or a
+    jr nz, .hide_requested
+
+    ; Scores visibles : les glyphes réécrivent tous leurs octets. Ne clear
+    ; que les dizaines lorsqu'on passe de deux chiffres à un chiffre.
+    ld a, (iy+STATE_VISIBLE)
+    or a
+    jr z, .draw_visible          ; ancienne image masquée : zone déjà noire
+    ld a, (LeftScore)
+    cp 10
+    jr nc, .left_tens_done
+    ld a, (iy+STATE_SCORE_L)
+    cp 10
+    jr c, .left_tens_done
+    call CLEAR_LEFT_TENS
+.left_tens_done:
+    ld a, (RightScore)
+    cp 10
+    jr nc, .right_tens_done
+    ld a, (iy+STATE_SCORE_R)
+    cp 10
+    jr c, .right_tens_done
+    call CLEAR_RIGHT_TENS
+.right_tens_done:
+.draw_visible:
+    call DRAW_SCORES
+    jr .scores_hidden
+
+.hide_requested:
+    ld a, (iy+STATE_VISIBLE)
+    or a
+    jr z, .scores_hidden         ; scores déjà masqués dans CE buffer
     call CLEAR_LEFT_SCORE
     call CLEAR_RIGHT_SCORE
-    call DRAW_RACKET_R
+.scores_hidden:
+    ; Mémoriser l'état réellement rendu dans CE buffer.
+    ld a, (LeftScore)
+    ld (iy+STATE_SCORE_L), a
+    ld a, (RightScore)
+    ld (iy+STATE_SCORE_R), a
+    ld a, (RoundActive)
+    or a
+    jr z, .visible_state
+    xor a
+    jr .store_state_visible
+.visible_state:
+    ld a, 1
+.store_state_visible:
+    ld (iy+STATE_VISIBLE), a
+.done:
     ret
 
 ; Efface les deux zones du score droit ligne par ligne. Les masques
 ; complémentaires préservent X=124 et X=131, qui partagent des octets
 ; avec les glyphes. La raquette droite est restaurée après le redraw.
 CLEAR_RIGHT_SCORE:
-    ld e, SCORE_Y
+    push ix
+    ld hl, SCORE_R_TENS_X
+    ld de, SCORE_Y
+    call PREPARE_ROW
     ld b, GLYPH_HEIGHT
 .row_loop:
-    push bc
-    push de
-    ld hl, SCORE_R_TENS_X
-    call CALC_PIXEL_ADDRESS  ; HL = octet de X=118
-    ld a, (hl)
-    and #00                  ; effacement #FF sur X=118/119
-    ld (hl), a
+    push hl                 ; conserve le début de la ligne courante
+    ld (hl), 0             ; X=118/119
+    inc hl
+    ld (hl), 0             ; X=120/121
+    inc hl
+    ld (hl), 0             ; X=122/123
     inc hl
     ld a, (hl)
-    and #00                  ; X=120/121
+    and #AA                ; conserve X=124, efface X=125
     ld (hl), a
     inc hl
-    ld a, (hl)
-    and #00                  ; X=122/123
-    ld (hl), a
+    ld (hl), 0             ; X=126/127
+    inc hl
+    ld (hl), 0             ; X=128/129
     inc hl
     ld a, (hl)
-    and #AA                  ; conserve X=124, efface X=125
+    and #55                ; efface X=130, conserve X=131
     ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #00                  ; X=126/127
-    ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #00                  ; X=128/129
-    ld (hl), a
-    inc hl
-    ld a, (hl)
-    and #55                  ; efface X=130, conserve X=131
-    ld (hl), a
-    pop de
-    pop bc
-    inc e
+
+    pop hl                  ; restaure le début de la ligne
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
     djnz .row_loop
+    pop ix
     ret
 
 ; Dessine uniquement le score droit, sans effacer les anciens pixels.
@@ -812,65 +1084,121 @@ DRAW_RIGHT_UNITS:
     call DRAW_GLYPH
     ret
 
-; A = chiffre de 0 à 9 ; sortie IX = glyphe correspondant.
-; Le bornage défensif garantit un index dans la table même si une donnée
-; est corrompue.
+; A = chiffre de 0 à 9. Mémorise l'index utilisé par le rendu préexpandé.
 SELECT_GLYPH:
     cp 10
     jr c, .valid_digit
     ld a, 9
 .valid_digit:
+    ld (GlyphIndex), a
+    ret
+
+; Prépare une ligne de glyphe ou de score.
+; Entrée : HL=X, DE=Y.
+; Sortie : HL=adresse vidéo de la première ligne + X/2,
+;          DE=pointeur sur ROW_DELTAS+2*Y.
+; É aussi GlyphParity et GlyphByteOffset pour le rendu Mode 0.
+PREPARE_ROW:
+    ld a, l
+    and 1
+    ld (GlyphParity), a
+    ld b, h
+    ld c, l
+    srl b
+    rr c
+    ld a, c
+    ld (GlyphByteOffset), a
+
+    ; Calcule d'abord la pointeuse de deltas, sans perdre Y.
+    push de
+    ld h, d
+    ld l, e
+    add hl, hl
+    ld bc, ROW_DELTAS
+    add hl, bc
+    push hl
+    pop bc
+    pop de
+
+    ; Calcule la base de ligne dans VIDEO_ROW_ADDR.
+    ld h, d
+    ld l, e
+    add hl, hl
+    ld de, VIDEO_ROW_ADDR
+    add hl, de
+    ld a, (hl)
+    inc hl
+    ld h, (hl)
+    ld l, a
+
+    ; Ajoute X/2 sans perdre la pointeuse de deltas en BC.
+    ld a, (GlyphByteOffset)
+    push bc             ; sauvegarde le pointeur de delta avant de changer C
     ld c, a
     ld b, 0
-    ld hl, GLYPH_OFFSETS
     add hl, bc
-    ld c, (hl)
-    ld b, 0
-    ld ix, GLYPH_TABLE
-    add ix, bc
+    pop bc
+    push bc
+    pop de
     ret
 
-; Dessine un glyphe de GLYPH_WIDTH × GLYPH_HEIGHT pixels.
-; HL = X, DE = Y, IX = pointeur sur les lignes du glyphe.
+; Dispatcher des routines de glyphes compilées.
+; HL=X, DE=Y ; GlyphIndex est posé par SELECT_GLYPH.
 DRAW_GLYPH:
     push ix
-    push iy
+    ld a, l
+    and 1
+    jr z, .kind_even
+    ld a, l
+    cp SCORE_R_X
+    jr z, .kind_right
+    ld a, 1
+    jr .kind_ready
+.kind_even:
+    xor a
+    jr .kind_ready
+.kind_right:
+    ld a, 2
+.kind_ready:
+    ld (GlyphKind), a
+    call PREPARE_ROW
     push hl
-    pop iy                 ; IY = X de départ
-    ld b, GLYPH_HEIGHT
-.row_loop:
-    push bc
-    ld a, (ix+0)
-    ld (GlyphRow), a
-    ld c, GLYPH_WIDTH
-    push iy
-    pop hl
-.col_loop:
-    ld a, (GlyphRow)
-    and #80                ; Bit de poids fort = colonne courante
-    jr z, .skip_pixel
-    call PLOT_PIXEL
-.skip_pixel:
-    ld a, (GlyphRow)
-    add a, a               ; Passe à la colonne suivante
-    ld (GlyphRow), a
+
+    ld a, (GlyphKind)
+    or a
+    jr z, .base_even
+    cp 1
+    jr z, .base_odd_left
+    ld hl, COMPILED_ODD_R_BASE
+    jr .base_ready
+.base_odd_left:
+    ld hl, COMPILED_ODD_L_BASE
+    jr .base_ready
+.base_even:
+    ld hl, COMPILED_EVEN_BASE
+.base_ready:
+    ld a, (GlyphIndex)
+    ld c, a
+    ld b, 0
+    add hl, bc
+    add hl, bc
+    ld a, (hl)
     inc hl
-    dec c
-    jr nz, .col_loop
-    pop bc
-    inc de
-    inc ix
-    djnz .row_loop
-    pop iy
+    ld h, (hl)
+    ld l, a
+    push hl
     pop ix
-    ret
+    pop hl
+    ld b, GLYPH_HEIGHT
+    jp (ix)
 
 ERASE_BALL:
-    ; Restaurer les octets sauvegardés avant le dessin de la balle.
-    ; Cela préserve exactement la ligne, les raquettes et les scores,
-    ; y compris lorsque la balle les chevauche.
-    ld ix, SaveBuffer
-    ld b, BALL_WIDTH * BALL_HEIGHT
+    ; Restaure les octets sauvegardés du buffer courant. Le nombre d'entrées
+    ; est 4 si BallX est pair, 8 s'il est impair.
+    push iy
+    pop ix                 ; IX = tampon de sauvegarde de ce buffer
+    ld a, (iy+STATE_SAVE_COUNT)
+    ld b, a
 .restore_pixel:
     ld l, (ix+0)
     ld h, (ix+1)
@@ -887,19 +1215,73 @@ DRAW_BALL:
     ld de, (BallY)
     ld (OldX), hl
     ld (OldY), de
+    push iy
+    pop ix                 ; IX = tampon de sauvegarde de ce buffer
+    call PREPARE_ROW
 
-    ; Sauvegarder d'abord toute la zone avant le dessin.
+    ; Mémorise le nombre d'entrées de sauvegarde pour ERASE_BALL.
+    ld a, (GlyphParity)
+    or a
+    jr z, .ball_even_count
+    ld a, 8
+    jr .ball_count_ready
+.ball_even_count:
+    ld a, 4
+.ball_count_ready:
+    ld (iy+STATE_SAVE_COUNT), a
     ld b, BALL_HEIGHT
-    ld c, BALL_WIDTH
-    ld ix, SaveBuffer
-    call SAVE_RECT
+.row_loop:
+    push hl                ; conserve le début de ligne pour le delta
+    ld a, (GlyphParity)
+    or a
+    jr z, .even_row
 
-    ; Puis dessiner la balle blanche avec le masque Mode 0 approprié.
-    ld hl, (OldX)
-    ld de, (OldY)
-    ld b, BALL_HEIGHT
-    ld c, BALL_WIDTH
-    call PLOT_RECT
+    ; BallX impair : deux octets, deux entrées de sauvegarde.
+    ld (ix+0), l
+    ld (ix+1), h
+    ld a, (hl)
+    ld (ix+2), a
+    inc hl
+    ld (ix+3), l
+    ld (ix+4), h
+    ld a, (hl)
+    ld (ix+5), a
+    dec hl
+    ld a, (hl)
+    or #55
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    or #AA
+    ld (hl), a
+    inc ix
+    inc ix
+    inc ix
+    inc ix
+    inc ix
+    inc ix
+    jr .row_done
+.even_row:
+    ; BallX pair : un octet plein, une entrée de sauvegarde.
+    ld (ix+0), l
+    ld (ix+1), h
+    ld a, (hl)
+    ld (ix+2), a
+    ld (hl), #FF
+    inc ix
+    inc ix
+    inc ix
+.row_done:
+    pop hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    djnz .row_loop
     ret
 
 UPDATE_POSITION:
@@ -1024,14 +1406,9 @@ POST_GOAL_RESET:
     ld hl, 1
     ld (VelY), hl
 
-    ; Les deux scores réapparaissent immédiatement, avec les scores mis à jour.
-    ; Effacer d'abord rend ce redraw idempotent ; la raquette droite
-    ; est restaurée après les glyphes car elle partage des octets avec eux.
-    ; MAIN_LOOP dessinera ensuite la balle réinitialisée une fois.
-    call CLEAR_LEFT_SCORE
-    call CLEAR_RIGHT_SCORE
-    call DRAW_SCORES
-    call DRAW_RACKET_R
+    ; Ne pas dessiner ici : la logique vient de changer RoundActive et les
+    ; scores. SYNC_SCORES réconciliera le buffer caché avant son prochain
+    ; affichage, puis la balle réinitialisée sera dessinée une seule fois.
     ret
 
 CHECK_LEFT_COLLISION:
@@ -1324,7 +1701,7 @@ PLOT_PIXEL_XOR:
 INIT_TABLES:
     ld ix, TABLE_Y_L
     ld iy, TABLE_Y_H
-    ld de, #C000
+    ld de, #4000
     ld b, 200
     ld c, 0
     
@@ -1385,14 +1762,34 @@ VelX:   dw 1
 VelY:   dw 1
 RacketLY:   dw RACKET_L_Y  ; position courante de la raquette gauche
 RacketRY:   dw RACKET_R_Y  ; position courante de la raquette droite
-OldRacketLY: dw RACKET_L_Y ; ancienne position utilisée pour l'effacement
-OldRacketRY: dw RACKET_R_Y ; ancienne position et restauration du score droit
 RacketTestMin: dw 0
 RacketTestMax: dw 0
 
-; Balle 2 × 4 pixels CPC, 3 octets sauvegardés par pixel.
-SaveBuffer: defs BALL_WIDTH * BALL_HEIGHT * 3
-GlyphRow:   defs 1
+; Deux états de rendu indépendants. Chaque structure commence par les
+; 24 octets (adresse logique + fond) de la balle 2 × 4, puis les anciennes
+; positions des raquettes et les valeurs/visibilité des scores.
+BufferStateA:
+    defs BALL_WIDTH * BALL_HEIGHT * 3
+    dw RACKET_L_Y
+    dw RACKET_R_Y
+    db 0, 0, 1              ; LeftScore, RightScore, scores visibles
+    db 4                    ; quatre octets sauvegardés si BallX est pair
+BufferStateB:
+    defs BALL_WIDTH * BALL_HEIGHT * 3
+    dw RACKET_L_Y
+    dw RACKET_R_Y
+    db 0, 0, 1
+    db 4
+
+; 0 = écriture A/#C0, 1 = écriture B/#C3. CurrentState est aussi chargé
+; dans IY par SELECT_WRITE_A/B ; il est utile pour l'inspection et le debug.
+WriteBuffer: db 0
+CurrentState: dw BufferStateA
+GlyphRow:   defs 1              ; conservé pour compatibilité avec l'ancien code
+GlyphIndex: defs 1              ; chiffre 0–9 sélectionné par SELECT_GLYPH
+GlyphKind: defs 1               ; 0=pair, 1=impair gauche, 2=unités droites
+GlyphParity: defs 1             ; X modulo 2 pour les masques Mode 0
+GlyphByteOffset: defs 1         ; X / 2, offset d'octet dans la ligne
 
 ; Glyphes bloc de 6 × 21 pixels, bits alignés à gauche.
 ; Chaque bande de 3 lignes est répétée trois fois. Les offsets sont en octets.
@@ -1489,6 +1886,6652 @@ NINE_GLYPH:
 
 GLYPH_OFFSETS:
     db 0, 21, 42, 63, 84, 105, 126, 147, 168, 189
+
+    ; Tables de rendu préexpandées : 6 bits de glyphe -> masques Mode 0.
+    ; Organisation : glyphe, parité X, 21 lignes, 4 masques par ligne.
+    ; Glyphes compilés par motif de 3 lignes identiques, bords impairs protégés.
+    COMPILED_EVEN_BASE:
+    dw COMPILED_EVEN_0
+    dw COMPILED_EVEN_1
+    dw COMPILED_EVEN_2
+    dw COMPILED_EVEN_3
+    dw COMPILED_EVEN_4
+    dw COMPILED_EVEN_5
+    dw COMPILED_EVEN_6
+    dw COMPILED_EVEN_7
+    dw COMPILED_EVEN_8
+    dw COMPILED_EVEN_9
+
+    COMPILED_ODD_L_BASE:
+    dw COMPILED_ODD_L_0
+    dw COMPILED_ODD_L_1
+    dw COMPILED_ODD_L_2
+    dw COMPILED_ODD_L_3
+    dw COMPILED_ODD_L_4
+    dw COMPILED_ODD_L_5
+    dw COMPILED_ODD_L_6
+    dw COMPILED_ODD_L_7
+    dw COMPILED_ODD_L_8
+    dw COMPILED_ODD_L_9
+
+    COMPILED_ODD_R_BASE:
+    dw COMPILED_ODD_R_0
+    dw COMPILED_ODD_R_1
+    dw COMPILED_ODD_R_2
+    dw COMPILED_ODD_R_3
+    dw COMPILED_ODD_R_4
+    dw COMPILED_ODD_R_5
+    dw COMPILED_ODD_R_6
+    dw COMPILED_ODD_R_7
+    dw COMPILED_ODD_R_8
+    dw COMPILED_ODD_R_9
+
+COMPILED_EVEN_0:
+    call COMPILED_EVEN_0_0
+    call COMPILED_EVEN_0_1
+    call COMPILED_EVEN_0_2
+    call COMPILED_EVEN_0_3
+    call COMPILED_EVEN_0_4
+    call COMPILED_EVEN_0_5
+    call COMPILED_EVEN_0_6
+    pop ix
+    ret
+
+COMPILED_EVEN_0_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_0_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_0_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_0_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_0_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_0_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_0_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1:
+    call COMPILED_EVEN_1_0
+    call COMPILED_EVEN_1_1
+    call COMPILED_EVEN_1_2
+    call COMPILED_EVEN_1_3
+    call COMPILED_EVEN_1_4
+    call COMPILED_EVEN_1_5
+    call COMPILED_EVEN_1_6
+    pop ix
+    ret
+
+COMPILED_EVEN_1_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_1_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2:
+    call COMPILED_EVEN_2_0
+    call COMPILED_EVEN_2_1
+    call COMPILED_EVEN_2_2
+    call COMPILED_EVEN_2_3
+    call COMPILED_EVEN_2_4
+    call COMPILED_EVEN_2_5
+    call COMPILED_EVEN_2_6
+    pop ix
+    ret
+
+COMPILED_EVEN_2_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_2_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3:
+    call COMPILED_EVEN_3_0
+    call COMPILED_EVEN_3_1
+    call COMPILED_EVEN_3_2
+    call COMPILED_EVEN_3_3
+    call COMPILED_EVEN_3_4
+    call COMPILED_EVEN_3_5
+    call COMPILED_EVEN_3_6
+    pop ix
+    ret
+
+COMPILED_EVEN_3_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_3_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4:
+    call COMPILED_EVEN_4_0
+    call COMPILED_EVEN_4_1
+    call COMPILED_EVEN_4_2
+    call COMPILED_EVEN_4_3
+    call COMPILED_EVEN_4_4
+    call COMPILED_EVEN_4_5
+    call COMPILED_EVEN_4_6
+    pop ix
+    ret
+
+COMPILED_EVEN_4_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_4_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5:
+    call COMPILED_EVEN_5_0
+    call COMPILED_EVEN_5_1
+    call COMPILED_EVEN_5_2
+    call COMPILED_EVEN_5_3
+    call COMPILED_EVEN_5_4
+    call COMPILED_EVEN_5_5
+    call COMPILED_EVEN_5_6
+    pop ix
+    ret
+
+COMPILED_EVEN_5_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_5_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6:
+    call COMPILED_EVEN_6_0
+    call COMPILED_EVEN_6_1
+    call COMPILED_EVEN_6_2
+    call COMPILED_EVEN_6_3
+    call COMPILED_EVEN_6_4
+    call COMPILED_EVEN_6_5
+    call COMPILED_EVEN_6_6
+    pop ix
+    ret
+
+COMPILED_EVEN_6_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_6_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7:
+    call COMPILED_EVEN_7_0
+    call COMPILED_EVEN_7_1
+    call COMPILED_EVEN_7_2
+    call COMPILED_EVEN_7_3
+    call COMPILED_EVEN_7_4
+    call COMPILED_EVEN_7_5
+    call COMPILED_EVEN_7_6
+    pop ix
+    ret
+
+COMPILED_EVEN_7_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_7_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8:
+    call COMPILED_EVEN_8_0
+    call COMPILED_EVEN_8_1
+    call COMPILED_EVEN_8_2
+    call COMPILED_EVEN_8_3
+    call COMPILED_EVEN_8_4
+    call COMPILED_EVEN_8_5
+    call COMPILED_EVEN_8_6
+    pop ix
+    ret
+
+COMPILED_EVEN_8_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_8_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9:
+    call COMPILED_EVEN_9_0
+    call COMPILED_EVEN_9_1
+    call COMPILED_EVEN_9_2
+    call COMPILED_EVEN_9_3
+    call COMPILED_EVEN_9_4
+    call COMPILED_EVEN_9_5
+    call COMPILED_EVEN_9_6
+    pop ix
+    ret
+
+COMPILED_EVEN_9_0:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9_1:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9_2:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9_3:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9_4:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9_5:
+    ld c, 3
+ .repeat:
+    ld (hl), #00
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_EVEN_9_6:
+    ld c, 3
+ .repeat:
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0:
+    call COMPILED_ODD_L_0_0
+    call COMPILED_ODD_L_0_1
+    call COMPILED_ODD_L_0_2
+    call COMPILED_ODD_L_0_3
+    call COMPILED_ODD_L_0_4
+    call COMPILED_ODD_L_0_5
+    call COMPILED_ODD_L_0_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_0_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_0_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1:
+    call COMPILED_ODD_L_1_0
+    call COMPILED_ODD_L_1_1
+    call COMPILED_ODD_L_1_2
+    call COMPILED_ODD_L_1_3
+    call COMPILED_ODD_L_1_4
+    call COMPILED_ODD_L_1_5
+    call COMPILED_ODD_L_1_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_1_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_1_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2:
+    call COMPILED_ODD_L_2_0
+    call COMPILED_ODD_L_2_1
+    call COMPILED_ODD_L_2_2
+    call COMPILED_ODD_L_2_3
+    call COMPILED_ODD_L_2_4
+    call COMPILED_ODD_L_2_5
+    call COMPILED_ODD_L_2_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_2_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_2_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3:
+    call COMPILED_ODD_L_3_0
+    call COMPILED_ODD_L_3_1
+    call COMPILED_ODD_L_3_2
+    call COMPILED_ODD_L_3_3
+    call COMPILED_ODD_L_3_4
+    call COMPILED_ODD_L_3_5
+    call COMPILED_ODD_L_3_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_3_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_3_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4:
+    call COMPILED_ODD_L_4_0
+    call COMPILED_ODD_L_4_1
+    call COMPILED_ODD_L_4_2
+    call COMPILED_ODD_L_4_3
+    call COMPILED_ODD_L_4_4
+    call COMPILED_ODD_L_4_5
+    call COMPILED_ODD_L_4_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_4_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_4_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5:
+    call COMPILED_ODD_L_5_0
+    call COMPILED_ODD_L_5_1
+    call COMPILED_ODD_L_5_2
+    call COMPILED_ODD_L_5_3
+    call COMPILED_ODD_L_5_4
+    call COMPILED_ODD_L_5_5
+    call COMPILED_ODD_L_5_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_5_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_5_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6:
+    call COMPILED_ODD_L_6_0
+    call COMPILED_ODD_L_6_1
+    call COMPILED_ODD_L_6_2
+    call COMPILED_ODD_L_6_3
+    call COMPILED_ODD_L_6_4
+    call COMPILED_ODD_L_6_5
+    call COMPILED_ODD_L_6_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_6_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_6_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7:
+    call COMPILED_ODD_L_7_0
+    call COMPILED_ODD_L_7_1
+    call COMPILED_ODD_L_7_2
+    call COMPILED_ODD_L_7_3
+    call COMPILED_ODD_L_7_4
+    call COMPILED_ODD_L_7_5
+    call COMPILED_ODD_L_7_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_7_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_7_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8:
+    call COMPILED_ODD_L_8_0
+    call COMPILED_ODD_L_8_1
+    call COMPILED_ODD_L_8_2
+    call COMPILED_ODD_L_8_3
+    call COMPILED_ODD_L_8_4
+    call COMPILED_ODD_L_8_5
+    call COMPILED_ODD_L_8_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_8_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_8_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9:
+    call COMPILED_ODD_L_9_0
+    call COMPILED_ODD_L_9_1
+    call COMPILED_ODD_L_9_2
+    call COMPILED_ODD_L_9_3
+    call COMPILED_ODD_L_9_4
+    call COMPILED_ODD_L_9_5
+    call COMPILED_ODD_L_9_6
+    pop ix
+    ret
+
+COMPILED_ODD_L_9_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_L_9_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0:
+    call COMPILED_ODD_R_0_0
+    call COMPILED_ODD_R_0_1
+    call COMPILED_ODD_R_0_2
+    call COMPILED_ODD_R_0_3
+    call COMPILED_ODD_R_0_4
+    call COMPILED_ODD_R_0_5
+    call COMPILED_ODD_R_0_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_0_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_0_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1:
+    call COMPILED_ODD_R_1_0
+    call COMPILED_ODD_R_1_1
+    call COMPILED_ODD_R_1_2
+    call COMPILED_ODD_R_1_3
+    call COMPILED_ODD_R_1_4
+    call COMPILED_ODD_R_1_5
+    call COMPILED_ODD_R_1_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_1_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_1_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2:
+    call COMPILED_ODD_R_2_0
+    call COMPILED_ODD_R_2_1
+    call COMPILED_ODD_R_2_2
+    call COMPILED_ODD_R_2_3
+    call COMPILED_ODD_R_2_4
+    call COMPILED_ODD_R_2_5
+    call COMPILED_ODD_R_2_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_2_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_2_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3:
+    call COMPILED_ODD_R_3_0
+    call COMPILED_ODD_R_3_1
+    call COMPILED_ODD_R_3_2
+    call COMPILED_ODD_R_3_3
+    call COMPILED_ODD_R_3_4
+    call COMPILED_ODD_R_3_5
+    call COMPILED_ODD_R_3_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_3_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_3_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4:
+    call COMPILED_ODD_R_4_0
+    call COMPILED_ODD_R_4_1
+    call COMPILED_ODD_R_4_2
+    call COMPILED_ODD_R_4_3
+    call COMPILED_ODD_R_4_4
+    call COMPILED_ODD_R_4_5
+    call COMPILED_ODD_R_4_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_4_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_4_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5:
+    call COMPILED_ODD_R_5_0
+    call COMPILED_ODD_R_5_1
+    call COMPILED_ODD_R_5_2
+    call COMPILED_ODD_R_5_3
+    call COMPILED_ODD_R_5_4
+    call COMPILED_ODD_R_5_5
+    call COMPILED_ODD_R_5_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_5_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_5_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6:
+    call COMPILED_ODD_R_6_0
+    call COMPILED_ODD_R_6_1
+    call COMPILED_ODD_R_6_2
+    call COMPILED_ODD_R_6_3
+    call COMPILED_ODD_R_6_4
+    call COMPILED_ODD_R_6_5
+    call COMPILED_ODD_R_6_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_6_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld a, (hl)
+    and #55
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_6_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7:
+    call COMPILED_ODD_R_7_0
+    call COMPILED_ODD_R_7_1
+    call COMPILED_ODD_R_7_2
+    call COMPILED_ODD_R_7_3
+    call COMPILED_ODD_R_7_4
+    call COMPILED_ODD_R_7_5
+    call COMPILED_ODD_R_7_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_7_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_7_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8:
+    call COMPILED_ODD_R_8_0
+    call COMPILED_ODD_R_8_1
+    call COMPILED_ODD_R_8_2
+    call COMPILED_ODD_R_8_3
+    call COMPILED_ODD_R_8_4
+    call COMPILED_ODD_R_8_5
+    call COMPILED_ODD_R_8_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_8_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_8_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9:
+    call COMPILED_ODD_R_9_0
+    call COMPILED_ODD_R_9_1
+    call COMPILED_ODD_R_9_2
+    call COMPILED_ODD_R_9_3
+    call COMPILED_ODD_R_9_4
+    call COMPILED_ODD_R_9_5
+    call COMPILED_ODD_R_9_6
+    pop ix
+    ret
+
+COMPILED_ODD_R_9_0:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9_1:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #AA
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9_2:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9_3:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9_4:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9_5:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    ld (hl), a
+    inc hl
+    ld (hl), #00
+    inc hl
+    ld (hl), #55
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+COMPILED_ODD_R_9_6:
+    ld c, 3
+ .repeat:
+    ld a, (hl)
+    and #AA
+    or #55
+    ld (hl), a
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld (hl), #FF
+    inc hl
+    ld a, (hl)
+    and #55
+    or #AA
+    ld (hl), a
+    inc hl
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ld a, (de)
+    add a, l
+    ld l, a
+    inc de
+    ld a, (de)
+    adc a, h
+    ld h, a
+    inc de
+    dec c
+    jr nz, .repeat
+    ret
+
+    ; Deltas 16 bits entre les adresses de lignes CPC consecutives.
+    ROW_DELTAS:
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048, 51280
+    dw 2048, 2048, 2048, 2048, 2048, 2048, 2048
+
+    VIDEO_ROW_ADDR:
+    dw 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720
+    dw 16464, 18512, 20560, 22608, 24656, 26704, 28752, 30800
+    dw 16544, 18592, 20640, 22688, 24736, 26784, 28832, 30880
+    dw 16624, 18672, 20720, 22768, 24816, 26864, 28912, 30960
+    dw 16704, 18752, 20800, 22848, 24896, 26944, 28992, 31040
+    dw 16784, 18832, 20880, 22928, 24976, 27024, 29072, 31120
+    dw 16864, 18912, 20960, 23008, 25056, 27104, 29152, 31200
+    dw 16944, 18992, 21040, 23088, 25136, 27184, 29232, 31280
+    dw 17024, 19072, 21120, 23168, 25216, 27264, 29312, 31360
+    dw 17104, 19152, 21200, 23248, 25296, 27344, 29392, 31440
+    dw 17184, 19232, 21280, 23328, 25376, 27424, 29472, 31520
+    dw 17264, 19312, 21360, 23408, 25456, 27504, 29552, 31600
+    dw 17344, 19392, 21440, 23488, 25536, 27584, 29632, 31680
+    dw 17424, 19472, 21520, 23568, 25616, 27664, 29712, 31760
+    dw 17504, 19552, 21600, 23648, 25696, 27744, 29792, 31840
+    dw 17584, 19632, 21680, 23728, 25776, 27824, 29872, 31920
+    dw 17664, 19712, 21760, 23808, 25856, 27904, 29952, 32000
+    dw 17744, 19792, 21840, 23888, 25936, 27984, 30032, 32080
+    dw 17824, 19872, 21920, 23968, 26016, 28064, 30112, 32160
+    dw 17904, 19952, 22000, 24048, 26096, 28144, 30192, 32240
+    dw 17984, 20032, 22080, 24128, 26176, 28224, 30272, 32320
+    dw 18064, 20112, 22160, 24208, 26256, 28304, 30352, 32400
+    dw 18144, 20192, 22240, 24288, 26336, 28384, 30432, 32480
+    dw 18224, 20272, 22320, 24368, 26416, 28464, 30512, 32560
+    dw 18304, 20352, 22400, 24448, 26496, 28544, 30592, 32640
 
     ALIGN 256
 TABLE_Y_L:  defs 200

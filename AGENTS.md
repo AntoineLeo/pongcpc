@@ -9,8 +9,8 @@
 
 ## Entry points and source of truth
 
-- `pong.asm` is the main game (`ORG #4000`). It uses **Mode 0** with `#7F8C`, resolution 160x200 pixels. X coordinates range from 0–159, Y from 0–199. The code uses pixel coordinates divided by 2 for byte offsets and `#AA`/`#55` pixel masks for the interleaved pixel bits in Mode 0.
-- Follow the assembly and build scripts when Markdown notes conflict with them. In particular, `manage_sprite.md` says XOR was rejected, but Pong currently draws and erases the ball with `PLOT_PIXEL_XOR`.
+- `pong.asm` is the main game (`ORG #8000`). It uses **Mode 0** with `#7F8C`, resolution 160x200 pixels. X coordinates range from 0–159, Y from 0–199. The code uses pixel coordinates divided by 2 for byte offsets and `#AA`/`#55` pixel masks for the interleaved pixel bits in Mode 0.
+- Follow the assembly and build scripts when Markdown notes conflict with them. In particular, `manage_sprite.md` says XOR was rejected; current ball rendering uses direct byte writes and row deltas rather than `PLOT_PIXEL_XOR`.
 
 ## CPC-specific gotchas
 

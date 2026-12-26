@@ -1,23 +1,48 @@
 # Spec: Architecture Mémoire & RAM (CPC 6128)
 
-## Cartographie RAM (64Ko)
-- **Taille Totale** : 65536 octets (#0000 - #FFFF).
-- **Division** : 4 blocs de 16Ko (Banks).
+## RAM principale et RAM d'extension
 
-## Zones Mémoire Clés
-| Plage d'Adresses | Usage Système / BASIC | Usage Recommandé (Assembleur) |
-| :--- | :--- | :--- |
-| **#0000 - #0170** | Vecteurs système, variables | À éviter (sauf techniques avancées). |
-| **#0170 - #3FFF** | Zone BASIC, variables | Utilisable si BASIC écrasé/inutilisé. |
-| **#4000 - #7FFF** | Mémoire "libre" (souvent Bank 1) | **Code & Données**. Zone idéale pour stocker le programme. |
-| **#8000 - #BFFF** | Mémoire "libre" | **Code Principale**. Adresse `ORG #8000` très courante. |
-| **#C000 - #FFFF** | **MÉMOIRE VIDÉO (ÉCRAN)** | Affichage graphique. Ne pas stocker de code ici (sera visible/corrompu). |
+Le CPC 6128 possède 64 Kio de RAM principale, divisés en quatre banks de 16 Kio, et 64 Kio supplémentaires d'extension (128 Kio au total). Le Pong n'utilise que la RAM principale :
 
-## Mémoire Vidéo
-- **Adresse de base** : #C000 (Standard CPC).
-- **Taille** : 16Ko (#C000 - #FFFF).
-- **Organisation** : Linéaire (octets se suivent) mais entrelacée physiquement à l'écran (Ligne 0, Ligne 8...).
-- **Ecriture** : Tout octet écrit dans cette zone est immédiatement affiché par le CRTC à l'image suivante.
+- bank 0 : `#0000-#3FFF` ;
+- bank 1 : `#4000-#7FFF` (buffer physique A) ;
+- bank 2 : `#8000-#BFFF` (code et données) ;
+- bank 3 : `#C000-#FFFF` (buffer physique B).
 
-## Interaction Système
-- **POKE** (Basic) : Ecriture directe en RAM (`POKE &C000, 255`). Utile pour les tests rapides.
+Les banks d'extension ne sont pas utilisées. Les configurations MMR `#C0` et `#C3` utilisées ici remappent la fenêtre CPU `#4000-#7FFF` ; elles ne déplacent pas le code en `#8000-#BFFF`. Le CRTC continue à lire la RAM principale physique linéairement, indépendamment du mapping CPU.
+
+## Carte mémoire du jeu
+
+| Plage | Usage |
+| :--- | :--- |
+| `#0000-#3DFF` | Non utilisé par le jeu. La ROM basse peut y être mappée avant l'initialisation du programme. |
+| `#3E00-#3FFF` | Marge de pile réservée. `SP` initial vaut `#3F00` et la pile croît vers les adresses basses. |
+| `#4000-#7FFF` | Buffer physique A et fenêtre logique CPU commune aux deux buffers. |
+| `#8000-#BFFF` | Code, données, glyphes compilés et tables du programme (`ORG #8000`). |
+| `#C000-#FFFF` | Buffer physique B. Ne contient ni code ni pile. |
+
+Le binaire final fait 11 666 octets, occupe `#8000-#AD91` et est chargé à `#8000`.
+
+### ROM basse et pile
+
+La pile est initialisée après `RMR=#8C`, avant le premier `CALL`. Cette commande conserve le Mode 0 et désactive les ROM haute et basse, ce qui rend la zone `#3F00` accessible en RAM. Sans elle, la ROM basse peut couvrir cette zone : les écritures de pile vont sous la ROM, mais les relectures peuvent venir de la ROM. Les adresses de retour lues peuvent donc différer de celles écrites et corrompre la pile. Il est inexact de résumer cela à des « écritures perdues ».
+
+## Fenêtre vidéo logique
+
+Tous les dessins CPU utilisent la base logique `#4000` :
+
+- `INIT_TABLES`, `CLS`, `CALC_PIXEL_ADDRESS`, `PLOT_PIXEL`, `SAVE_PIXEL`, `PLOT_FULL_BYTE`, `PLOT_PIXEL_XOR`, `SAVE_RECT`, `PLOT_RECT`, les scores, les sprites et `DRAW_BOUNDARIES` utilisent cette base ou les tables dérivées ;
+- les adresses conservées dans les tampons de la balle sont donc aussi logiques ;
+- `#C0` dirige la fenêtre vers la banque physique A `#4000` ;
+- `#C3` la dirige vers la banque physique B `#C000`.
+
+Le Mode 0 utilise 80 octets par ligne, 160 pixels et 200 lignes. Les tables `TABLE_Y_L/TABLE_Y_H` décrivent l'entrelacement CPC dans la fenêtre `#4000-#7FFF`. Les accès directs à `#C000` sont interdits pour le CPU du jeu, y compris sur 6128.
+
+## CRTC
+
+R12/R13 sélectionnent l'adresse de départ affichée :
+
+- `#10/#00` pour `#4000` (buffer A) ;
+- `#30/#00` pour `#C000` (buffer B).
+
+Les registres sont sélectionnés via `#BCxx` et leurs valeurs sont écrites via `#BDxx`. Le double buffering ne copie pas les 16 Kio entre les buffers pendant le jeu ; il change seulement le MMR CPU et l'offset CRTC à la VBL. Le séquencement exact R12/R13/MMR et ses limites de validation sont documentés dans `Spec_Double_Buffering.md`.
